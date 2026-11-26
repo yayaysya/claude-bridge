@@ -20,6 +20,8 @@ import { Marked, Renderer } from "marked";
   let lastRenderedSessionId = "";
   let lastRenderedStartIndex = 0;
   let lastRenderedCount = 0;
+  let editingTabId = null;
+  let editingHistoryId = null;
   const renderedMsgCache = new Map();
 
   function escapeHtml(str) {
@@ -188,6 +190,7 @@ import { Marked, Renderer } from "marked";
   });
 
   const sessionTrigger = document.getElementById("sessionTrigger");
+  const sessionPinBadge = document.getElementById("sessionPinBadge");
   const sessionTitleText = document.getElementById("sessionTitleText");
   const quotaBtn = document.getElementById("quotaBtn");
   const quotaText = document.getElementById("quotaText");
@@ -200,6 +203,8 @@ import { Marked, Renderer } from "marked";
   const historyListBody = document.getElementById("historyListBody");
   const searchHistoryBtn = document.getElementById("searchHistoryBtn");
   const tabStrip = document.getElementById("tabStrip");
+  const tabContextMenu = document.getElementById("tabContextMenu");
+  const renamePopover = document.getElementById("renamePopover");
   const slashPopover = document.getElementById("slashPopover");
   const cacheAlertBar = document.getElementById("cacheAlertBar");
   const handoffBtn = document.getElementById("handoffBtn");
@@ -281,8 +286,30 @@ import { Marked, Renderer } from "marked";
     '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
   const ICON_REFRESH =
     '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
+  const ICON_PIN =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>';
+  const ICON_PIN_FILLED =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5" fill="none" stroke-width="2.2"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>';
+  const ICON_EDIT =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+  const ICON_CLOSE_SM =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>';
+
+  function closeTabContextMenu() {
+    if (tabContextMenu) {
+      tabContextMenu.classList.remove("open");
+    }
+  }
+
+  function closeRenamePopover() {
+    if (renamePopover) {
+      renamePopover.classList.remove("open");
+    }
+  }
 
   function togglePopover(name) {
+    closeTabContextMenu();
+    closeRenamePopover();
     openPopover = openPopover === name ? null : name;
     historyPopover.classList.toggle("open", openPopover === "history");
     quotaPopover.classList.toggle("open", openPopover === "quota");
@@ -293,6 +320,8 @@ import { Marked, Renderer } from "marked";
   }
 
   function closePopovers() {
+    closeTabContextMenu();
+    closeRenamePopover();
     if (!openPopover) return;
     openPopover = null;
     historyPopover.classList.remove("open");
@@ -301,6 +330,97 @@ import { Marked, Renderer } from "marked";
     settingsPopover.classList.remove("open");
     permPopover.classList.remove("open");
     modelPopover.classList.remove("open");
+  }
+
+  function openRenamePopover(sessionId, currentTitle) {
+    if (!renamePopover || !sessionId) return;
+    closeTabContextMenu();
+    renamePopover.innerHTML =
+      '<div class="rename-popover-title">修改对话标题</div>' +
+      '<div class="rename-popover-row">' +
+      '<input id="renamePopoverInput" class="rename-popover-input" type="text" maxlength="60" value="' + escapeHtml(currentTitle || "") + '" placeholder="输入新标题..." />' +
+      '<button type="button" id="renamePopoverSave" class="rename-popover-save">保存</button>' +
+      "</div>";
+    renamePopover.classList.add("open");
+    const input = document.getElementById("renamePopoverInput");
+    const saveBtn = document.getElementById("renamePopoverSave");
+    const commit = () => {
+      const next = (input ? input.value : "").trim();
+      closeRenamePopover();
+      if (next && next !== (currentTitle || "").trim()) {
+        vscode.postMessage({ type: "renameSession", sessionId, title: next });
+      }
+    };
+    if (saveBtn) {
+      saveBtn.addEventListener("click", commit);
+    }
+    if (input) {
+      input.focus();
+      input.select();
+      input.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          commit();
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          closeRenamePopover();
+        }
+      });
+    }
+  }
+
+  function openTabContextMenu(event, info) {
+    if (!tabContextMenu || !info || !info.id) return;
+    event.preventDefault();
+    event.stopPropagation();
+    closePopovers();
+
+    const pinLabel = info.pinned ? "取消置顶" : "置顶对话";
+    const pinIcon = info.pinned ? ICON_PIN_FILLED : ICON_PIN;
+    tabContextMenu.innerHTML =
+      '<button type="button" class="ctx-menu-item" data-ctx-action="rename">' +
+      '<span class="ctx-menu-icon">' + ICON_EDIT + "</span>" +
+      "<span>重命名对话</span>" +
+      "</button>" +
+      '<button type="button" class="ctx-menu-item ' + (info.pinned ? "is-pinned" : "") + '" data-ctx-action="pin">' +
+      '<span class="ctx-menu-icon">' + pinIcon + "</span>" +
+      "<span>" + pinLabel + "</span>" +
+      "</button>" +
+      (info.fromTab
+        ? '<div class="popover-divider"></div>' +
+          '<button type="button" class="ctx-menu-item danger" data-ctx-action="close">' +
+          '<span class="ctx-menu-icon">' + ICON_CLOSE_SM + "</span>" +
+          "<span>关闭标签</span>" +
+          "</button>"
+        : "");
+
+    tabContextMenu.classList.add("open");
+    const menuW = tabContextMenu.offsetWidth || 148;
+    const menuH = tabContextMenu.offsetHeight || 110;
+    const maxX = Math.max(8, window.innerWidth - menuW - 8);
+    const maxY = Math.max(8, window.innerHeight - menuH - 8);
+    tabContextMenu.style.left = Math.min(Math.max(8, event.clientX), maxX) + "px";
+    tabContextMenu.style.top = Math.min(Math.max(8, event.clientY), maxY) + "px";
+
+    tabContextMenu.querySelectorAll("[data-ctx-action]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const action = btn.dataset.ctxAction;
+        closeTabContextMenu();
+        if (action === "rename") {
+          if (info.fromTab) {
+            startTabInlineRename(info.id, info.title);
+          } else {
+            openRenamePopover(info.id, info.title);
+          }
+        } else if (action === "pin") {
+          vscode.postMessage({ type: "togglePinSession", sessionId: info.id });
+        } else if (action === "close") {
+          flushDraftNow();
+          vscode.postMessage({ type: "closeTab", sessionId: info.id });
+        }
+      });
+    });
   }
 
   document.addEventListener("click", (e) => {
@@ -322,11 +442,29 @@ import { Marked, Renderer } from "marked";
     hideSlashPopover();
   });
 
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeTabContextMenu();
+      closeRenamePopover();
+    }
+  });
+
   sessionTrigger.addEventListener("click", () => {
     togglePopover("history");
     if (openPopover === "history" && historySearchInput && historySearchQuery) {
       historySearchInput.focus();
     }
+  });
+
+  sessionTrigger.addEventListener("contextmenu", (e) => {
+    if (!currentState || !currentState.activeSession) return;
+    const act = currentState.activeSession;
+    openTabContextMenu(e, {
+      id: act.id,
+      title: act.title || "新对话",
+      pinned: Boolean(act.pinned),
+      fromTab: false,
+    });
   });
 
   if (searchHistoryBtn) {
@@ -1049,20 +1187,35 @@ import { Marked, Renderer } from "marked";
       return;
     }
 
+    if (editingHistoryId) {
+      return;
+    }
+
     const listHtml = (state.sessions || [])
       .map((s) => {
         const isActive = s.id === state.activeSession.id;
+        const isPinned = Boolean(s.pinned);
         const subParts = [];
         if (showProfileTag && s.profileName) subParts.push(s.profileName);
         subParts.push(s.messageCount + " 条消息");
         if (s.updatedAt) subParts.push(formatShortTime(s.updatedAt));
+        const pinBadgeHtml = isPinned
+          ? '<span class="history-pin-badge" title="已置顶">' + ICON_PIN_FILLED + "</span>"
+          : "";
         return (
-          '<div class="history-item ' + (isActive ? "active" : "") + '" data-sid="' + escapeHtml(s.id) + '">' +
+          '<div class="history-item ' + (isActive ? "active" : "") + (isPinned ? " pinned" : "") + '" data-sid="' + escapeHtml(s.id) + '">' +
           '<div class="history-main">' +
+          '<div class="history-title-row">' +
+          pinBadgeHtml +
           '<span class="history-title">' + escapeHtml(s.title) + "</span>" +
+          "</div>" +
           '<span class="history-sub">' + escapeHtml(subParts.join(" · ")) + "</span>" +
           "</div>" +
-          '<button class="history-del" data-del="' + escapeHtml(s.id) + '" title="删除会话">×</button>' +
+          '<div class="history-actions">' +
+          '<button type="button" class="history-action-btn ' + (isPinned ? "pinned" : "") + '" data-pin-sid="' + escapeHtml(s.id) + '" title="' + (isPinned ? "取消置顶" : "置顶对话") + '">' + (isPinned ? ICON_PIN_FILLED : ICON_PIN) + "</button>" +
+          '<button type="button" class="history-action-btn" data-rename-sid="' + escapeHtml(s.id) + '" title="重命名对话">' + ICON_EDIT + "</button>" +
+          '<button type="button" class="history-del" data-del="' + escapeHtml(s.id) + '" title="删除会话">×</button>' +
+          "</div>" +
           "</div>"
         );
       })
@@ -1073,10 +1226,29 @@ import { Marked, Renderer } from "marked";
 
     historyListBody.querySelectorAll("[data-sid]").forEach((el) => {
       el.addEventListener("click", (e) => {
-        if (e.target && e.target.closest("[data-del]")) return;
+        if (e.target && e.target.closest(".history-actions, .history-rename-input")) return;
         flushDraftNow();
         vscode.postMessage({ type: "selectSession", sessionId: el.dataset.sid });
         closePopovers();
+      });
+    });
+    historyListBody.querySelectorAll("[data-pin-sid]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const sid = btn.dataset.pinSid;
+        if (sid) {
+          vscode.postMessage({ type: "togglePinSession", sessionId: sid });
+        }
+      });
+    });
+    historyListBody.querySelectorAll("[data-rename-sid]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const sid = btn.dataset.renameSid;
+        const target = (state.sessions || []).find((item) => item.id === sid);
+        if (sid && target) {
+          startHistoryInlineRename(sid, target.title || "");
+        }
       });
     });
     historyListBody.querySelectorAll("[data-del]").forEach((btn) => {
@@ -1085,6 +1257,52 @@ import { Marked, Renderer } from "marked";
         vscode.postMessage({ type: "deleteSession", sessionId: btn.dataset.del });
       });
     });
+  }
+
+  function startHistoryInlineRename(sessionId, currentTitle) {
+    if (!historyListBody || !sessionId) return;
+    const itemEl = Array.from(historyListBody.querySelectorAll("[data-sid]")).find(
+      (el) => el.dataset.sid === sessionId
+    );
+    if (!itemEl) return;
+    const titleEl = itemEl.querySelector(".history-title");
+    if (!titleEl) return;
+
+    editingHistoryId = sessionId;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "history-rename-input";
+    input.maxLength = 60;
+    input.value = currentTitle || "";
+    titleEl.replaceWith(input);
+
+    let finished = false;
+    const finish = (commit) => {
+      if (finished) return;
+      finished = true;
+      const next = input.value.trim();
+      editingHistoryId = null;
+      if (commit && next && next !== (currentTitle || "").trim()) {
+        vscode.postMessage({ type: "renameSession", sessionId, title: next });
+      } else if (currentState) {
+        renderHistoryBody(currentState);
+      }
+    };
+
+    input.addEventListener("click", (ev) => ev.stopPropagation());
+    input.addEventListener("keydown", (ev) => {
+      ev.stopPropagation();
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        finish(true);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        finish(false);
+      }
+    });
+    input.addEventListener("blur", () => finish(true));
+    input.focus();
+    input.select();
   }
 
   function formatIdleDuration(minutes) {
@@ -1319,8 +1537,60 @@ import { Marked, Renderer } from "marked";
     });
   }
 
+  function startTabInlineRename(sessionId, currentTitle) {
+    if (!tabStrip || !sessionId) return;
+    const tabEl = Array.from(tabStrip.querySelectorAll("[data-tab-sid]")).find(
+      (el) => el.dataset.tabSid === sessionId
+    );
+    if (!tabEl) {
+      openRenamePopover(sessionId, currentTitle);
+      return;
+    }
+    const titleEl = tabEl.querySelector(".chat-tab-title");
+    if (!titleEl) return;
+
+    editingTabId = sessionId;
+    tabEl.classList.add("editing");
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "chat-tab-rename-input";
+    input.maxLength = 60;
+    input.value = currentTitle || "";
+    titleEl.replaceWith(input);
+
+    let finished = false;
+    const finish = (commit) => {
+      if (finished) return;
+      finished = true;
+      const next = input.value.trim();
+      editingTabId = null;
+      if (commit && next && next !== (currentTitle || "").trim()) {
+        vscode.postMessage({ type: "renameSession", sessionId, title: next });
+      } else if (currentState) {
+        renderTabStrip(currentState);
+      }
+    };
+
+    input.addEventListener("click", (ev) => ev.stopPropagation());
+    input.addEventListener("dblclick", (ev) => ev.stopPropagation());
+    input.addEventListener("keydown", (ev) => {
+      ev.stopPropagation();
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        finish(true);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        finish(false);
+      }
+    });
+    input.addEventListener("blur", () => finish(true));
+    input.focus();
+    input.select();
+  }
+
   function renderTabStrip(state) {
     if (!tabStrip) return;
+    if (editingTabId) return;
     const tabs = state.openTabs || [];
     if (tabs.length < 2) {
       tabStrip.style.display = "none";
@@ -1332,9 +1602,15 @@ import { Marked, Renderer } from "marked";
       tabs
         .map((t) => {
           const isAct = t.id === activeId;
+          const isPinned = Boolean(t.pinned);
+          const pinHtml = isPinned
+            ? '<span class="chat-tab-pin" title="已置顶">' + ICON_PIN_FILLED + "</span>"
+            : "";
           const dotHtml = t.isRunning ? '<span class="tab-run-dot" title="后台回复中"></span>' : "";
+          const tip = (isPinned ? "📌 " : "") + t.title + "（右键可重命名或置顶，双击改名）";
           return (
-            '<div class="chat-tab ' + (isAct ? "active" : "") + '" data-tab-sid="' + escapeHtml(t.id) + '" title="' + escapeHtml(t.title) + '">' +
+            '<div class="chat-tab ' + (isAct ? "active" : "") + (isPinned ? " pinned" : "") + '" data-tab-sid="' + escapeHtml(t.id) + '" title="' + escapeHtml(tip) + '">' +
+            pinHtml +
             dotHtml +
             '<span class="chat-tab-title">' + escapeHtml(t.title) + "</span>" +
             '<button type="button" class="chat-tab-close" data-close-tab="' + escapeHtml(t.id) + '" title="关闭此标签（仅收起，不删历史记录）">×</button>' +
@@ -1346,11 +1622,31 @@ import { Marked, Renderer } from "marked";
 
     tabStrip.querySelectorAll("[data-tab-sid]").forEach((el) => {
       el.addEventListener("click", (e) => {
-        if (e.target && e.target.closest("[data-close-tab]")) return;
+        if (e.target && e.target.closest("[data-close-tab], .chat-tab-rename-input")) return;
         const sid = el.dataset.tabSid;
         if (sid && sid !== activeId) {
           flushDraftNow();
           vscode.postMessage({ type: "selectSession", sessionId: sid });
+        }
+      });
+      el.addEventListener("dblclick", (e) => {
+        if (e.target && e.target.closest("[data-close-tab], .chat-tab-rename-input")) return;
+        const sid = el.dataset.tabSid;
+        const tabInfo = tabs.find((item) => item.id === sid);
+        if (sid && tabInfo) {
+          startTabInlineRename(sid, tabInfo.title || "");
+        }
+      });
+      el.addEventListener("contextmenu", (e) => {
+        const sid = el.dataset.tabSid;
+        const tabInfo = tabs.find((item) => item.id === sid);
+        if (sid && tabInfo) {
+          openTabContextMenu(e, {
+            id: sid,
+            title: tabInfo.title || "新对话",
+            pinned: Boolean(tabInfo.pinned),
+            fromTab: true,
+          });
         }
       });
     });
@@ -1385,7 +1681,12 @@ import { Marked, Renderer } from "marked";
       autoResize();
     }
 
-    // 顶栏会话名 & 状态
+    // 顶栏会话名 & 置顶图钉 & 状态
+    const activePinned = Boolean(state.activeSession && state.activeSession.pinned);
+    if (sessionPinBadge) {
+      sessionPinBadge.style.display = activePinned ? "inline-flex" : "none";
+      sessionPinBadge.innerHTML = activePinned ? ICON_PIN_FILLED : "";
+    }
     sessionTitleText.textContent = (state.activeSession && state.activeSession.title) || "新对话";
 
     const st = state.bridge.status;

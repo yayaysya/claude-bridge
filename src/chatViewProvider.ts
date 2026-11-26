@@ -208,6 +208,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const sessionSummaries = orderedSessions.map((s) => ({
       id: s.id,
       title: s.title,
+      pinned: Boolean(s.pinned),
       profileId: s.profileId || "default",
       profileName: profileNameMap.get(s.profileId || "default") || "",
       updatedAt: s.updatedAt,
@@ -266,6 +267,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const openTabs = this.sessions.getOpenTabs().map((s) => ({
       id: s.id,
       title: s.title || "新对话",
+      pinned: Boolean(s.pinned),
       isRunning: this.claude.isRunning() && this.runningSessionId === s.id,
       hasDraft: Boolean(
         (s.draftText && s.draftText.trim()) ||
@@ -522,6 +524,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       }
 
+      case "renameSession": {
+        const id = String(msg.sessionId ?? "");
+        const title = String(msg.title ?? "");
+        if (!id || !title.trim()) {
+          return;
+        }
+        this.sessions.renameSession(id, title);
+        this.syncState();
+        break;
+      }
+
+      case "togglePinSession": {
+        const id = String(msg.sessionId ?? "");
+        if (!id) {
+          return;
+        }
+        const pinned = typeof msg.pinned === "boolean" ? msg.pinned : undefined;
+        this.sessions.togglePinSession(id, pinned);
+        this.syncState();
+        break;
+      }
+
       case "loadMoreMessages": {
         const step = Math.max(10, Math.min(60, Number(msg.step) || 20));
         const active = this.sessions.getActiveSession();
@@ -732,7 +756,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       timestamp: Date.now(),
     };
 
-    if (session.messages.length === 0) {
+    if (session.messages.length === 0 && !session.titleLocked) {
       const cleanTitle = (userText || finalAttachments[0]?.label || "新对话")
         .replace(/\s+/g, " ")
         .trim();
@@ -1424,6 +1448,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               <path fill-rule="evenodd" clip-rule="evenodd" d="M2 1H16V4H18V7H16V9H15V13H13V9H12V13H10V9H8V13H6V9H5V13H3V9H2V7H0V4H2V1ZM5 4V6H7V4H5ZM11 4V6H13V4H11Z"/>
             </svg>
           </span>
+          <span id="sessionPinBadge" class="header-pin-badge" style="display:none;" title="已置顶"></span>
           <span id="sessionTitleText" class="session-name">新对话</span>
           <span class="chevron">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -1467,6 +1492,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     </header>
 
     <div id="tabStrip" class="tab-strip" style="display:none;"></div>
+    <div id="tabContextMenu" class="popover tab-context-menu"></div>
+    <div id="renamePopover" class="popover rename-popover"></div>
 
     <div id="historyPopover" class="popover history-popover">
       <div class="history-search-wrap">

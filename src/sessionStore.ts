@@ -85,6 +85,12 @@ export interface ChatSession {
   draftText?: string;
   /** 输入框中已挂起但未发送的附件芯片 */
   draftAttachments?: ContextAttachment[];
+  /** 是否置顶（支持多个置顶，置顶会话排在最前） */
+  pinned?: boolean;
+  /** 置顶时间戳，用于保持多个置顶会话的稳定顺序 */
+  pinnedAt?: number;
+  /** 用户手动重命名后锁定标题，避免首条消息自动覆盖 */
+  titleLocked?: boolean;
   createdAt: number;
   updatedAt: number;
   messages: ChatMessage[];
@@ -229,7 +235,17 @@ export class SessionStore {
   }
 
   public listSessions(): ChatSession[] {
-    return [...this.sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+    return [...this.sessions].sort((a, b) => {
+      const aPinned = Boolean(a.pinned);
+      const bPinned = Boolean(b.pinned);
+      if (aPinned !== bPinned) {
+        return aPinned ? -1 : 1;
+      }
+      if (aPinned && bPinned) {
+        return (a.pinnedAt ?? 0) - (b.pinnedAt ?? 0);
+      }
+      return b.updatedAt - a.updatedAt;
+    });
   }
 
   /** 纯本地跨会话全文搜索（0 网络、0 Token，支持空格分隔多关键词 AND 匹配） */
@@ -294,7 +310,7 @@ export class SessionStore {
     return this.sessions.find((s) => s.id === sessionId);
   }
 
-  /** 获取当前顶部标签栏打开的会话列表（保持标签顺序） */
+  /** 获取当前顶部标签栏打开的会话列表（置顶标签排在最前，其余保持打开顺序） */
   public getOpenTabs(): ChatSession[] {
     this.openTabIds = this.openTabIds.filter((id) =>
       this.sessions.some((s) => s.id === id)
@@ -302,12 +318,17 @@ export class SessionStore {
     if (this.activeSessionId && !this.openTabIds.includes(this.activeSessionId)) {
       this.openTabIds.push(this.activeSessionId);
     }
-    return this.openTabIds
+    const opened = this.openTabIds
       .map((id) => this.sessions.find((s) => s.id === id))
       .filter((s): s is ChatSession => Boolean(s));
+    const pinnedTabs = opened
+      .filter((s) => Boolean(s.pinned))
+      .sort((a, b) => (a.pinnedAt ?? 0) - (b.pinnedAt ?? 0));
+    const normalTabs = opened.filter((s) => !s.pinned);
+    return [...pinnedTabs, ...normalTabs];
   }
 
-  /** 将指定会话加入顶部标签栏（最多保留 8 个，避免拥挤） */
+  /** 将指定会话加入顶部标签栏（最多保留 8 个，淘汰时保护已置顶标签） */
   private ensureTabOpen(sessionId: string): void {
     if (!sessionId) {
       return;
@@ -315,9 +336,13 @@ export class SessionStore {
     if (!this.openTabIds.includes(sessionId)) {
       this.openTabIds.push(sessionId);
       if (this.openTabIds.length > 8) {
-        const dropIdx = this.openTabIds.findIndex(
-          (id) => id !== this.activeSessionId && id !== sessionId
-        );
+        const dropIdx = this.openTabIds.findIndex((id) => {
+          if (id === this.activeSessionId || id === sessionId) {
+            return false;
+          }
+          const target = this.sessions.find((s) => s.id === id);
+          return !target?.pinned;
+        });
         if (dropIdx >= 0) {
           this.openTabIds.splice(dropIdx, 1);
         }
@@ -367,12 +392,45 @@ export class SessionStore {
     };
     this.sessions.unshift(session);
     if (this.sessions.length > MAX_SESSIONS) {
-      this.sessions = this.sessions.slice(0, MAX_SESSIONS);
+      // 裁剪超量历史会话时保留所有已置顶会话
+      const pinned = this.sessions.filter((s) => Boolean(s.pinned));
+      const normal = this.sessions.filter((s) => !s.pinned);
+      const keepNormal = Math.max(0, MAX_SESSIONS - pinned.length);
+      this.sessions = [...pinned, ...normal.slice(0, keepNormal)];
     }
     this.activeSessionId = session.id;
     this.ensureTabOpen(session.id);
     this.persistSessions();
     return session;
+  }
+
+  /** 手动修改会话标题并锁定，避免后续被首条消息覆盖 */
+  public renameSession(sessionId: string, rawTitle: string): ChatSession | undefined {
+    const target = this.sessions.find((s) => s.id === sessionId);
+    if (!target) {
+      return undefined;
+    }
+    const cleaned = rawTitle.replace(/\s+/g, " ").trim();
+    if (!cleaned) {
+      return target;
+    }
+    target.title = cleaned.length > 60 ? cleaned.slice(0, 60) : cleaned;
+    target.titleLocked = true;
+    this.persistSessions();
+    return target;
+  }
+
+  /** 切换或设置会话置顶状态（支持多个置顶） */
+  public togglePinSession(sessionId: string, pinned?: boolean): ChatSession | undefined {
+    const target = this.sessions.find((s) => s.id === sessionId);
+    if (!target) {
+      return undefined;
+    }
+    const nextPinned = typeof pinned === "boolean" ? pinned : !target.pinned;
+    target.pinned = nextPinned;
+    target.pinnedAt = nextPinned ? Date.now() : undefined;
+    this.persistSessions();
+    return target;
   }
 
   /** 切换 VPS 档案时，自动切换到该 VPS 在当前项目下的最近会话（没有则新建空白会话） */

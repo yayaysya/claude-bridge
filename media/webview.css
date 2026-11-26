@@ -735,11 +735,59 @@ body {
   font-weight: 500;
 }
 
+.chat-tab.pinned {
+  border-color: var(--border-strong);
+  background: rgba(128, 128, 128, 0.08);
+  color: var(--fg);
+}
+
+.chat-tab.pinned.active {
+  background: var(--claude-orange-soft);
+  border-color: var(--claude-orange-border);
+}
+
+.chat-tab.editing {
+  max-width: 196px;
+  min-width: 110px;
+}
+
+.chat-tab-pin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--claude-orange);
+  flex-shrink: 0;
+  transform: rotate(35deg);
+}
+
+.header-pin-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--claude-orange);
+  flex-shrink: 0;
+  transform: rotate(35deg);
+}
+
 .chat-tab-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   flex: 1;
+}
+
+.chat-tab-rename-input {
+  flex: 1;
+  min-width: 60px;
+  width: 100%;
+  border: 1px solid var(--claude-orange-border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 11.5px;
+  padding: 1px 5px;
+  outline: none;
 }
 
 .tab-run-dot {
@@ -793,6 +841,106 @@ body {
   color: var(--fg);
   border-color: var(--claude-orange-border);
   background: var(--surface-hover);
+}
+
+/* 标签页自定义右键菜单 & 单标签重命名浮层 */
+.tab-context-menu {
+  position: fixed;
+  z-index: 90;
+  min-width: 146px;
+  padding: 4px;
+}
+
+.ctx-menu-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s, color 0.12s;
+}
+
+.ctx-menu-item:hover {
+  background: var(--surface-hover);
+}
+
+.ctx-menu-item.is-pinned .ctx-menu-icon {
+  color: var(--claude-orange);
+}
+
+.ctx-menu-item.danger:hover {
+  background: rgba(241, 76, 76, 0.14);
+  color: var(--danger);
+}
+
+.ctx-menu-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.rename-popover {
+  top: 44px;
+  left: 10px;
+  width: 260px;
+  max-width: calc(100% - 20px);
+  padding: 8px;
+  z-index: 85;
+}
+
+.rename-popover-title {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
+.rename-popover-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rename-popover-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 12px;
+  padding: 5px 8px;
+  outline: none;
+}
+
+.rename-popover-input:focus {
+  border-color: var(--claude-orange-border);
+}
+
+.rename-popover-save {
+  border: 1px solid var(--claude-orange-border);
+  background: var(--claude-orange-soft);
+  color: var(--fg);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.rename-popover-save:hover {
+  background: var(--claude-orange);
+  color: #fff;
 }
 
 /* 输入框上方 `/` Skill 快捷选择弹层 */
@@ -1267,15 +1415,77 @@ body {
   gap: 2px;
 }
 
+.history-title-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.history-pin-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--claude-orange);
+  flex-shrink: 0;
+  transform: rotate(35deg);
+}
+
 .history-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.history-rename-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--claude-orange-border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 12.5px;
+  padding: 1px 6px;
+  outline: none;
+}
+
 .history-sub {
   font-size: 10.5px;
   color: var(--muted);
+}
+
+.history-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.history-action-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  border-radius: 4px;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.65;
+  padding: 0;
+}
+
+.history-action-btn:hover {
+  background: rgba(128, 128, 128, 0.2);
+  color: var(--fg);
+  opacity: 1;
+}
+
+.history-action-btn.pinned {
+  color: var(--claude-orange);
+  opacity: 1;
 }
 
 .history-del {
