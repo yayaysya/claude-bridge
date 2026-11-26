@@ -34,6 +34,23 @@ import {
   formatSnapshotForPrompt,
   GitBadgeInfo,
 } from "./workspaceContext";
+import {
+  analyzeStep2Changes,
+  appendWorkflowStepDirective,
+  buildStep3InterfaceReviewPrompt,
+  buildStep5CodeVulnerabilityPrompt,
+  collectChangedFiles,
+  collectReviewDiffSnippet,
+  createInitialWorkflowState,
+  DevWorkflowState,
+  extractReviewCheckItems,
+  parseWorkflowBlocksFromText,
+  readWorkflowSpecFile,
+  saveWorkflowSpecFile,
+  shouldEnforceReadOnly,
+  WorkflowStep,
+  WorkflowViewPayload,
+} from "./workflowManager";
 
 /**
  * 侧边栏 Agent 聊天面板（DuDuNiao · 渡渡鸟）
@@ -336,6 +353,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         openTabs,
         skills: localSkills,
         sessions: sessionSummaries,
+        workflow: this.resolveWorkflowContext(activeSession)?.viewPayload ?? null,
       },
     });
   }
@@ -670,6 +688,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         await this.handleRetryMessage(messageId);
         break;
       }
+
+      case "workflowAction": {
+        await this.handleWorkflowAction(msg);
+        break;
+      }
     }
   }
 
@@ -688,6 +711,32 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     let session = this.sessions.getActiveSession();
+
+    // 拦截 /flow 斜杠命令：一键在主会话开启 5 步研发工作流
+    const flowCmdMatch = userText.match(/^\/flow(?:\s+([\s\S]*))?$/i);
+    if (flowCmdMatch) {
+      if (session.workflowLink) {
+        const main = this.sessions.setActiveSession(session.workflowLink.mainSessionId);
+        if (main) {
+          session = main;
+        }
+      }
+      if (!session.workflow) {
+        session.workflow = createInitialWorkflowState();
+      } else {
+        session.workflow.active = true;
+        session.workflow.updatedAt = Date.now();
+      }
+      const restRequirement = (flowCmdMatch[1] ?? "").trim();
+      if (!restRequirement) {
+        session.draftText = "";
+        this.sessions.save();
+        this.syncState();
+        return;
+      }
+      userText = restRequirement;
+    }
+
     const attachments = [...(session.draftAttachments ?? [])];
 
     // 强保护：若当前是一个缓存已过期（>=58 分钟）的长会话，禁止直接冷启动续发，避免一发白烧 20%~30% 额度
@@ -875,8 +924,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     }
 
+    const wfCtx = this.resolveWorkflowContext(session);
+    const enforceReadOnly = shouldEnforceReadOnly(
+      wfCtx?.wf,
+      wfCtx?.viewingRole ?? "main"
+    );
+    const effectiveCfg = enforceReadOnly
+      ? { ...cfg, permissionMode: "plan" as PermissionMode }
+      : cfg;
+
+    const rawUserPrompt = userMsg.meta?.workflowRawPrompt
+      ? userMsg.meta.workflowRawPrompt
+      : appendWorkflowStepDirective(
+          userMsg.text,
+          wfCtx?.wf,
+          wfCtx?.viewingRole ?? "main"
+        );
+
     const fullPrompt = this.claude.buildPrompt(
-      userMsg.text,
+      rawUserPrompt,
       attachments,
       this.mergeHandoffIntoContext(session, contextBlock)
     );
@@ -894,7 +960,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.streamingMessageId = assistantMsg.id;
     let sawLiveFiveHourQuota = false;
     const handle = this.claude.runTurn({
-      cfg,
+      cfg: effectiveCfg,
       prompt: fullPrompt,
       claudeSessionId: canResumeRemote ? session.claudeSessionId : undefined,
       assistantMsg,
@@ -954,6 +1020,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (assistantMsg.meta?.failCount) {
         assistantMsg.meta = { ...assistantMsg.meta, failCount: undefined };
       }
+      await this.advanceWorkflowAfterTurn(session, assistantMsg);
     }
 
     session.updatedAt = Date.now();
@@ -1518,6 +1585,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     <footer class="composer-outer">
       <div id="cacheAlertBar" class="cache-alert-bar" style="display:none;"></div>
+      <div id="workflowBar" class="workflow-bar" style="display:none;"></div>
       <div class="composer-card">
         <div id="composerContext" class="composer-context"></div>
         <textarea id="promptInput" placeholder="Ask Claude anything... (Enter 发送，Shift+Enter 换行)"></textarea>
@@ -1530,6 +1598,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             <button id="modelBtn" class="pill-btn" title="切换远程模型与思考强度">
               <span id="modelBtnLabel">Default</span>
               <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <button id="flowToggleBtn" class="pill-btn flow-pill-btn" title="开启或收起 5 步研发流（方案 ➔ 接口 ➔ 独立审接口 ➔ 分块写代码 ➔ 独立查漏洞）">
+              <span id="flowToggleLabel">⚡ 5步流</span>
             </button>
           </div>
           <div class="composer-bar-right">
@@ -1560,5 +1631,514 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   <script nonce="${nonce}" src="${jsUri}"></script>
 </body>
 </html>`;
+  }
+
+  /** 解析当前会话（主会话或关联审查会话）所属的 5 步工作流上下文 */
+  private resolveWorkflowContext(session: ReturnType<SessionStore["getActiveSession"]>):
+    | {
+        mainSession: ReturnType<SessionStore["getActiveSession"]>;
+        wf: DevWorkflowState;
+        viewingRole: "main" | "interface_review" | "code_review";
+        viewPayload: WorkflowViewPayload;
+      }
+    | undefined {
+    let mainSession = session;
+    let viewingRole: "main" | "interface_review" | "code_review" = "main";
+
+    if (session.workflowLink) {
+      const linked = this.sessions.getSessionById(session.workflowLink.mainSessionId);
+      if (!linked || !linked.workflow || !linked.workflow.active) {
+        return undefined;
+      }
+      mainSession = linked;
+      viewingRole =
+        session.workflowLink.reviewKind === "interface"
+          ? "interface_review"
+          : "code_review";
+    } else if (!session.workflow || !session.workflow.active) {
+      return undefined;
+    }
+
+    const wf = mainSession.workflow!;
+    let reviewSourceMessages = session.messages;
+    if (viewingRole === "main") {
+      if (wf.step === 3 && wf.interfaceReviewSessionId) {
+        const rev = this.sessions.getSessionById(wf.interfaceReviewSessionId);
+        if (rev) {
+          reviewSourceMessages = rev.messages;
+        }
+      } else if (wf.step === 5 && wf.codeReviewSessionId) {
+        const rev = this.sessions.getSessionById(wf.codeReviewSessionId);
+        if (rev) {
+          reviewSourceMessages = rev.messages;
+        }
+      }
+    }
+
+    const reviewItems =
+      wf.step === 3 || wf.step === 5 || viewingRole !== "main"
+        ? extractReviewCheckItems(reviewSourceMessages)
+        : [];
+
+    const viewPayload: WorkflowViewPayload = {
+      active: wf.active,
+      viewingRole,
+      mainSessionId: mainSession.id,
+      mainSessionTitle: mainSession.title || "主对话",
+      interfaceReviewSessionId: wf.interfaceReviewSessionId,
+      codeReviewSessionId: wf.codeReviewSessionId,
+      step: wf.step,
+      step4Phase: wf.step4Phase,
+      enforcedReadOnly: shouldEnforceReadOnly(wf, viewingRole),
+      blocks: wf.blocks,
+      currentBlockIndex: wf.currentBlockIndex,
+      specRelPath: wf.specRelPath,
+      specAbsPath: wf.specAbsPath,
+      interfaceFiles: wf.interfaceFiles ?? [],
+      step2WarnImplFiles: wf.step2WarnImplFiles ?? [],
+      reviewItems,
+    };
+
+    return { mainSession, wf, viewingRole, viewPayload };
+  }
+
+  /** 单轮回复结束后自动推进第 2 步文件检测与第 4 步功能块状态流转 */
+  private async advanceWorkflowAfterTurn(
+    session: ReturnType<SessionStore["getActiveSession"]>,
+    assistantMsg: ChatMessage
+  ): Promise<void> {
+    const wfCtx = this.resolveWorkflowContext(session);
+    if (!wfCtx || wfCtx.viewingRole !== "main") {
+      return;
+    }
+    const { wf } = wfCtx;
+
+    if (wf.step === 2) {
+      const { interfaceFiles, warnImplFiles } = await analyzeStep2Changes(
+        getActiveWorkspacePath(),
+        wf.baselineFiles ?? []
+      );
+      wf.interfaceFiles = interfaceFiles;
+      wf.step2WarnImplFiles = warnImplFiles;
+      wf.updatedAt = Date.now();
+      return;
+    }
+
+    if (wf.step === 4) {
+      if (wf.step4Phase === "plan_blocks") {
+        const parsed = parseWorkflowBlocksFromText(assistantMsg.text || "");
+        wf.blocks =
+          parsed.length > 0
+            ? parsed
+            : [
+                {
+                  id: "blk_1",
+                  title: "核心逻辑实现",
+                  status: "active",
+                },
+              ];
+        wf.currentBlockIndex = 0;
+        wf.step4Phase = "confirm_io";
+        wf.updatedAt = Date.now();
+        return;
+      }
+
+      if (wf.step4Phase === "write_block") {
+        if (wf.blocks[wf.currentBlockIndex]) {
+          wf.blocks[wf.currentBlockIndex].status = "done";
+        }
+        if (wf.currentBlockIndex + 1 < wf.blocks.length) {
+          wf.currentBlockIndex += 1;
+          wf.blocks[wf.currentBlockIndex].status = "active";
+          wf.step4Phase = "confirm_io";
+        } else {
+          wf.step4Phase = "compile";
+        }
+        wf.updatedAt = Date.now();
+      }
+    }
+  }
+
+  /** 在指定会话中发起一条工作流自动引导消息 */
+  private async sendWorkflowTurn(
+    targetSession: ReturnType<SessionStore["getActiveSession"]>,
+    displayText: string,
+    workflowRawPrompt?: string
+  ): Promise<void> {
+    if (this.claude.isRunning() || this.isHandingOff) {
+      return;
+    }
+    this.sessions.setActiveSession(targetSession.id);
+    this.visibleMessageCount = Math.max(20, this.visibleMessageCount + 2);
+
+    const userMsg: ChatMessage = {
+      id: `msg_${Date.now()}_u`,
+      role: "user",
+      text: displayText,
+      meta: workflowRawPrompt ? { workflowRawPrompt } : undefined,
+      timestamp: Date.now(),
+    };
+    const assistantMsg: ChatMessage = {
+      id: `msg_${Date.now()}_a`,
+      role: "assistant",
+      text: "",
+      thinking: "",
+      tools: [],
+      timestamp: Date.now(),
+    };
+
+    targetSession.messages.push(userMsg, assistantMsg);
+    targetSession.updatedAt = Date.now();
+    this.sessions.save();
+    this.syncState();
+
+    await this.executeAssistantTurn(targetSession, userMsg, assistantMsg, 0);
+  }
+
+  /** 统一处理前端 5 步工作流引导卡发来的交互动作 */
+  private async handleWorkflowAction(msg: Record<string, unknown>): Promise<void> {
+    const action = String(msg.action ?? "");
+    const active = this.sessions.getActiveSession();
+
+    if (action === "toggle") {
+      let target = active;
+      if (active.workflowLink) {
+        const linked = this.sessions.setActiveSession(active.workflowLink.mainSessionId);
+        if (linked) {
+          target = linked;
+        }
+      }
+      if (!target.workflow) {
+        target.workflow = createInitialWorkflowState();
+      } else {
+        target.workflow.active = !target.workflow.active;
+        target.workflow.updatedAt = Date.now();
+      }
+      this.sessions.save();
+      this.syncState();
+      return;
+    }
+
+    const wfCtx = this.resolveWorkflowContext(active);
+    if (!wfCtx) {
+      return;
+    }
+    const { mainSession, wf, viewingRole } = wfCtx;
+
+    if (action === "exit" || action === "finish") {
+      wf.active = false;
+      wf.updatedAt = Date.now();
+      this.sessions.setActiveSession(mainSession.id);
+      this.sessions.save();
+      this.syncState();
+      if (action === "finish") {
+        void vscode.window.showInformationMessage("🎉 已完成本次 5 步研发流！");
+      }
+      return;
+    }
+
+    if (action === "switchMain") {
+      this.sessions.setActiveSession(mainSession.id);
+      this.visibleMessageCount = 20;
+      this.syncState();
+      return;
+    }
+
+    if (action === "openSpec") {
+      if (wf.specAbsPath) {
+        await this.openLocalFile(wf.specAbsPath);
+      }
+      return;
+    }
+
+    if (action === "jumpStep") {
+      if (this.claude.isRunning()) {
+        return;
+      }
+      const nextStep = Number(msg.step) as WorkflowStep;
+      if (![1, 2, 3, 4, 5].includes(nextStep)) {
+        return;
+      }
+      wf.step = nextStep;
+      wf.updatedAt = Date.now();
+      if (nextStep === 3 && wf.interfaceReviewSessionId) {
+        this.sessions.setActiveSession(wf.interfaceReviewSessionId);
+      } else if (nextStep === 5 && wf.codeReviewSessionId) {
+        this.sessions.setActiveSession(wf.codeReviewSessionId);
+      } else {
+        this.sessions.setActiveSession(mainSession.id);
+      }
+      this.sessions.save();
+      this.syncState();
+      return;
+    }
+
+    if (this.claude.isRunning() || this.isHandingOff) {
+      vscode.window.showInformationMessage("请等待当前 AI 回复完成后再操作下一步。");
+      return;
+    }
+
+    const workspacePath = getActiveWorkspacePath();
+
+    switch (action) {
+      case "confirmSpec": {
+        if (!workspacePath) {
+          vscode.window.showWarningMessage("请先在 VS Code 中打开本地项目文件夹，以便保存 .superpowers 方案文件。");
+          return;
+        }
+        // 提取主会话中最新一条有效的 AI 方案回复作为 spec.md 初稿（用户可随时手改）
+        let latestPlan = "";
+        for (let i = mainSession.messages.length - 1; i >= 0; i--) {
+          const m = mainSession.messages[i];
+          if (m.role === "assistant" && !m.meta?.isError && (m.text || "").trim()) {
+            latestPlan = m.text.trim();
+            break;
+          }
+        }
+        const firstUserReq =
+          mainSession.messages.find((m) => m.role === "user" && (m.text || "").trim())
+            ?.text.trim() ?? "";
+
+        if (!latestPlan && !firstUserReq) {
+          vscode.window.showWarningMessage("请先在第 1 步输入你的需求并与 AI 讨论出方案后再定稿。");
+          return;
+        }
+
+        const specDoc = [
+          `# 需求与设计方案：${mainSession.title || "未命名任务"}`,
+          "",
+          firstUserReq ? `## 初始需求背景\n\n${firstUserReq}\n` : "",
+          "## 定稿方案",
+          "",
+          latestPlan || "（待补充）",
+        ]
+          .filter(Boolean)
+          .join("\n");
+
+        const saved = saveWorkflowSpecFile(
+          workspacePath,
+          mainSession.title || "task",
+          specDoc,
+          wf.specAbsPath
+        );
+        wf.specAbsPath = saved.absPath;
+        wf.specRelPath = saved.relPath;
+        wf.baselineFiles = await collectChangedFiles(workspacePath);
+        wf.interfaceFiles = [];
+        wf.step2WarnImplFiles = [];
+        wf.step = 2;
+        wf.updatedAt = Date.now();
+        this.sessions.save();
+        this.syncState();
+
+        // 在后台静默打开 spec.md 预览，方便用户随时对照或微调
+        try {
+          const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(saved.absPath));
+          await vscode.window.showTextDocument(doc, { preview: true, preserveFocus: true });
+        } catch {
+          // 忽略打开编辑器失败
+        }
+
+        await this.sendWorkflowTurn(
+          mainSession,
+          `✓ 方案已定稿保存至 \`${saved.relPath}\`。现在进入第 2 步：请对照该方案只设计或修改头文件 / 公共接口定义，暂不要编写具体实现代码。`
+        );
+        break;
+      }
+
+      case "startInterfaceReview": {
+        const { interfaceFiles, warnImplFiles } = await analyzeStep2Changes(
+          workspacePath,
+          wf.baselineFiles ?? []
+        );
+        wf.interfaceFiles = interfaceFiles;
+        wf.step2WarnImplFiles = warnImplFiles;
+        wf.step = 3;
+
+        const revSession = this.sessions.createSession(this.profiles.getActiveProfile().id);
+        const baseTitle = (mainSession.title || "当前任务").slice(0, 18);
+        revSession.title = `🕵️ [审接口] ${baseTitle}`;
+        revSession.titleLocked = true;
+        revSession.workflowLink = {
+          mainSessionId: mainSession.id,
+          reviewKind: "interface",
+        };
+        wf.interfaceReviewSessionId = revSession.id;
+        wf.updatedAt = Date.now();
+        this.sessions.save();
+
+        const specContent = readWorkflowSpecFile(wf.specAbsPath);
+        const diffSnippet = await collectReviewDiffSnippet(
+          workspacePath,
+          interfaceFiles.length > 0 ? interfaceFiles : undefined
+        );
+        const rawPrompt = buildStep3InterfaceReviewPrompt({
+          specRelPath: wf.specRelPath,
+          specContent,
+          interfaceFiles,
+          diffSnippet,
+        });
+        const targetLabel =
+          interfaceFiles.length > 0 ? interfaceFiles.join(", ") : "当前改动的接口文件";
+
+        await this.sendWorkflowTurn(
+          revSession,
+          `🕵️ 启动第 3 步独立接口审查（对照 \`${wf.specRelPath || "spec.md"}\` 挑刺审查：${targetLabel}）`,
+          rawPrompt
+        );
+        break;
+      }
+
+      case "applyReviewItems": {
+        const items = Array.isArray(msg.items)
+          ? msg.items.map((x) => String(x).trim()).filter(Boolean)
+          : [];
+        const note = String(msg.note ?? "").trim();
+        if (items.length === 0 && !note) {
+          vscode.window.showWarningMessage("请先勾选至少一条要采纳的审查意见，或在输入框写一句补充说明。");
+          return;
+        }
+
+        const isFromCodeReview = viewingRole === "code_review" || wf.step === 5;
+        if (isFromCodeReview) {
+          wf.step = 4;
+          wf.step4Phase = "compile";
+        } else {
+          wf.step = 2;
+        }
+        wf.updatedAt = Date.now();
+        active.draftText = "";
+        this.sessions.save();
+
+        const bulletList = items.map((it, idx) => `${idx + 1}. ${it}`).join("\n");
+        const promptLines = isFromCodeReview
+          ? [
+              "独立代码漏洞审查后，我确认需要修复以下问题（请修复代码并确保不破坏既定接口语义）：",
+              bulletList,
+              note ? `\n我的补充要求：${note}` : "",
+            ]
+          : [
+              "独立接口审查后，我确认采纳以下修改意见，请据此修改头文件 / 公共接口（仍不要编写具体函数实现）：",
+              bulletList,
+              note ? `\n我的补充要求：${note}` : "",
+            ];
+
+        await this.sendWorkflowTurn(
+          mainSession,
+          promptLines.filter(Boolean).join("\n")
+        );
+        break;
+      }
+
+      case "approveInterface": {
+        wf.step = 4;
+        wf.step4Phase = "plan_blocks";
+        wf.blocks = [];
+        wf.currentBlockIndex = 0;
+        wf.updatedAt = Date.now();
+        this.sessions.save();
+
+        await this.sendWorkflowTurn(
+          mainSession,
+          "✓ 接口审查已通过。现在进入第 4 步：请先按实现先后顺序拆分功能块清单，并只汇报【第 1 块】的输入、输出和要做的事（先不要写代码）。"
+        );
+        break;
+      }
+
+      case "confirmBlockIo": {
+        const note = String(msg.note ?? "").trim();
+        wf.step = 4;
+        wf.step4Phase = "write_block";
+        wf.updatedAt = Date.now();
+        mainSession.draftText = "";
+        this.sessions.save();
+
+        const curBlock = wf.blocks[wf.currentBlockIndex];
+        const label = curBlock
+          ? `第 ${wf.currentBlockIndex + 1}/${wf.blocks.length} 块「${curBlock.title}」`
+          : "当前功能块";
+        const display = note
+          ? `✓ 确认${label}的输入/输出与步骤（补充要求：${note}），请开始填充这一块的代码。`
+          : `✓ 确认${label}的输入/输出与步骤，请开始填充这一块的代码。`;
+
+        await this.sendWorkflowTurn(mainSession, display);
+        break;
+      }
+
+      case "tweakPrevBlock": {
+        if (wf.step === 4) {
+          if (wf.step4Phase === "confirm_io" && wf.currentBlockIndex > 0) {
+            wf.blocks[wf.currentBlockIndex].status = "todo";
+            wf.currentBlockIndex -= 1;
+          }
+          if (wf.blocks[wf.currentBlockIndex]) {
+            wf.blocks[wf.currentBlockIndex].status = "active";
+          }
+          wf.step4Phase = "write_block";
+          wf.updatedAt = Date.now();
+          this.sessions.save();
+          this.syncState();
+        }
+        break;
+      }
+
+      case "skipToCompile": {
+        wf.step = 4;
+        wf.blocks.forEach((b) => {
+          b.status = "done";
+        });
+        wf.step4Phase = "compile";
+        wf.updatedAt = Date.now();
+        this.sessions.save();
+        this.syncState();
+        break;
+      }
+
+      case "aiCompile": {
+        wf.step = 4;
+        wf.step4Phase = "compile";
+        wf.updatedAt = Date.now();
+        this.sessions.save();
+
+        await this.sendWorkflowTurn(
+          mainSession,
+          "🛠 请在本地工作区执行编译检查；如果有编译报错或本次引入的告警，请直接定位修复直到编译通过。"
+        );
+        break;
+      }
+
+      case "startCodeReview": {
+        const changedFiles = await collectChangedFiles(workspacePath);
+        wf.step = 5;
+
+        const revSession = this.sessions.createSession(this.profiles.getActiveProfile().id);
+        const baseTitle = (mainSession.title || "当前任务").slice(0, 18);
+        revSession.title = `🛡 [查漏洞] ${baseTitle}`;
+        revSession.titleLocked = true;
+        revSession.workflowLink = {
+          mainSessionId: mainSession.id,
+          reviewKind: "code",
+        };
+        wf.codeReviewSessionId = revSession.id;
+        wf.updatedAt = Date.now();
+        this.sessions.save();
+
+        const specContent = readWorkflowSpecFile(wf.specAbsPath);
+        const diffSnippet = await collectReviewDiffSnippet(workspacePath);
+        const rawPrompt = buildStep5CodeVulnerabilityPrompt({
+          specRelPath: wf.specRelPath,
+          specContent,
+          changedFiles,
+          diffSnippet,
+        });
+
+        await this.sendWorkflowTurn(
+          revSession,
+          `🛡 启动第 5 步独立代码漏洞审查（共涉及 ${changedFiles.length || 1} 个改动文件，排查空指针/越界/漏释放/逻辑边界）`,
+          rawPrompt
+        );
+        break;
+      }
+    }
   }
 }

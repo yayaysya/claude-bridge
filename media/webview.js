@@ -207,6 +207,9 @@ import { Marked, Renderer } from "marked";
   const renamePopover = document.getElementById("renamePopover");
   const slashPopover = document.getElementById("slashPopover");
   const cacheAlertBar = document.getElementById("cacheAlertBar");
+  const workflowBar = document.getElementById("workflowBar");
+  const flowToggleBtn = document.getElementById("flowToggleBtn");
+  const flowToggleLabel = document.getElementById("flowToggleLabel");
   const handoffBtn = document.getElementById("handoffBtn");
   const quotaPopover = document.getElementById("quotaPopover");
   const serverPopover = document.getElementById("serverPopover");
@@ -221,6 +224,10 @@ import { Marked, Renderer } from "marked";
   const composerContext = document.getElementById("composerContext");
   const promptInput = document.getElementById("promptInput");
   const sendBtn = document.getElementById("sendBtn");
+
+  /** 5 步流审查问题已勾选 ID 集合与上次渲染签名缓存 */
+  const wfCheckedIds = new Set();
+  let lastWorkflowSig = "";
 
   const PERM_OPTIONS = [
     {
@@ -558,6 +565,13 @@ import { Marked, Renderer } from "marked";
   });
   permBtn.addEventListener("click", () => togglePopover("perm"));
   modelBtn.addEventListener("click", () => togglePopover("model"));
+  if (flowToggleBtn) {
+    flowToggleBtn.addEventListener("click", () => {
+      flushDraftNow();
+      closePopovers();
+      vscode.postMessage({ type: "workflowAction", action: "toggle" });
+    });
+  }
 
   statusBtn.addEventListener("click", () => {
     togglePopover("server");
@@ -672,6 +686,7 @@ import { Marked, Renderer } from "marked";
       tag: "Skill",
     }));
     const builtins = [
+      { name: "flow", desc: "开启 5 步研发流（方案 ➔ 接口 ➔ 独立审接口 ➔ 分块写代码 ➔ 查漏洞）", tag: "工作流" },
       { name: "compact", desc: "在当前会话原地压缩上下文（官方内置）", tag: "内置" },
     ];
     const all = [...skillItems, ...builtins];
@@ -1442,6 +1457,447 @@ import { Marked, Renderer } from "marked";
     }
   }
 
+  /** 渲染贴在输入框正上方的 5 步研发工作流引导卡 */
+  function renderWorkflowBar(state) {
+    if (!workflowBar) return;
+    const wf = state.workflow;
+    if (flowToggleBtn && flowToggleLabel) {
+      if (wf && wf.active) {
+        flowToggleBtn.classList.add("active");
+        flowToggleLabel.textContent = "⚡ 5步流 · " + wf.step + "/5";
+      } else {
+        flowToggleBtn.classList.remove("active");
+        flowToggleLabel.textContent = "⚡ 5步流";
+      }
+    }
+
+    if (!wf || !wf.active) {
+      if (workflowBar.style.display !== "none") {
+        workflowBar.style.display = "none";
+        workflowBar.innerHTML = "";
+      }
+      lastWorkflowSig = "";
+      return;
+    }
+
+    const reviewIdsKey = (wf.reviewItems || []).map((it) => it.id).join(",");
+    const checkedKey = Array.from(wfCheckedIds).sort().join(",");
+    const sig = JSON.stringify({
+      step: wf.step,
+      phase: wf.step4Phase,
+      role: wf.viewingRole,
+      ro: wf.enforcedReadOnly,
+      idx: wf.currentBlockIndex,
+      blocks: wf.blocks,
+      spec: wf.specRelPath,
+      warn: wf.step2WarnImplFiles,
+      revKey: reviewIdsKey,
+      chk: checkedKey,
+      running: Boolean(state.isRunning),
+    });
+
+    if (sig === lastWorkflowSig && workflowBar.style.display === "block") {
+      return;
+    }
+    lastWorkflowSig = sig;
+    workflowBar.style.display = "block";
+
+    const stepNames = ["①方案", "②接口", "③审接口", "④写代码", "⑤查漏洞"];
+    const stepDotsHtml = [1, 2, 3, 4, 5]
+      .map((n) => {
+        const cls =
+          n === wf.step ? "active" : n < wf.step ? "done" : "todo";
+        return (
+          '<button type="button" class="wf-step-chip ' +
+          cls +
+          '" data-wf-jump="' +
+          n +
+          '" title="点击跳转到第 ' +
+          n +
+          ' 步"' +
+          (state.isRunning ? " disabled" : "") +
+          ">" +
+          stepNames[n - 1] +
+          "</button>"
+        );
+      })
+      .join('<span class="wf-step-arrow">➔</span>');
+
+    let stageTitle = "";
+    let lockTag = wf.enforcedReadOnly
+      ? '<span class="wf-lock-tag readonly">🔒 只读保护</span>'
+      : '<span class="wf-lock-tag editable">✏️ 允许写入</span>';
+    let hintText = "";
+    const actions = [];
+
+    if (wf.step === 1) {
+      stageTitle = "第 1/5 步 · 需求澄清与方案设计";
+      hintText =
+        "在下方描述需求并回答 AI 追问（当前物理锁死只读防抢跑）；方案满意后点右侧定稿保存 spec.md：";
+      actions.push({
+        act: "confirmSpec",
+        label: "✓ 定稿保存 spec.md，去写头文件 →",
+        primary: true,
+      });
+    } else if (wf.step === 2) {
+      stageTitle = "第 2/5 步 · 头文件 / 公共接口设计";
+      hintText =
+        "本步只写头文件或接口定义（不写函数实现）。满意后一键拉起干净的独立 AI 挑刺：";
+      if (wf.specRelPath) {
+        actions.push({
+          act: "openSpec",
+          label: "📄 打开 spec.md",
+          primary: false,
+        });
+      }
+      actions.push({
+        act: "startInterfaceReview",
+        label: "🔍 提交给独立 AI 挑刺接口 →",
+        primary: true,
+      });
+    } else if (wf.step === 3) {
+      stageTitle = "第 3/5 步 · 独立 AI 挑刺头文件";
+      hintText =
+        "独立审查员正在挑刺过度设计与冗余字段。勾选你认可的问题带回主对话改，或直接通过进入写代码：";
+      if (wf.viewingRole !== "main") {
+        actions.push({
+          act: "switchMain",
+          label: "⇄ 看主对话",
+          primary: false,
+        });
+      }
+      if (!wf.interfaceReviewSessionId) {
+        actions.push({
+          act: "startInterfaceReview",
+          label: "🔍 启动独立 AI 挑刺接口 →",
+          primary: true,
+        });
+      } else {
+        const selCount = (wf.reviewItems || []).filter((it) =>
+          wfCheckedIds.has(it.id)
+        ).length;
+        actions.push({
+          act: "applyReviewItems",
+          label:
+            "↩ 勾选意见带回修改" + (selCount > 0 ? " (" + selCount + ")" : ""),
+          primary: false,
+        });
+        actions.push({
+          act: "approveInterface",
+          label: "✓ 接口过关，去分块写代码 →",
+          primary: true,
+        });
+      }
+    } else if (wf.step === 4) {
+      const totalBlk = (wf.blocks || []).length;
+      const curBlk = (wf.blocks || [])[wf.currentBlockIndex];
+      const blkNo = wf.currentBlockIndex + 1;
+      if (wf.step4Phase === "plan_blocks") {
+        stageTitle = "第 4/5 步 · 拆分实现功能块";
+        hintText = state.isRunning
+          ? "正在拆分功能块并汇报第 1 块的【输入 / 输出 / 要做的事】…"
+          : "点击右侧按钮让 AI 先拆分功能块并汇报第 1 块输入输出（或直接跳到编译）：";
+        actions.push({
+          act: "skipToCompile",
+          label: "跳到编译阶段",
+          primary: false,
+        });
+        actions.push({
+          act: "approveInterface",
+          label: "🧩 拆分功能块并报第 1 块输入输出 →",
+          primary: true,
+        });
+      } else if (wf.step4Phase === "confirm_io") {
+        stageTitle =
+          "第 4/5 步 · 核对块 " +
+          blkNo +
+          "/" +
+          Math.max(1, totalBlk) +
+          " 输入输出";
+        hintText =
+          "请看上方 AI 汇报的【输入 / 输出 / 要做的事】：想调整直接打字说，没问题点确认才放行填代码：";
+        if (wf.currentBlockIndex > 0) {
+          actions.push({
+            act: "tweakPrevBlock",
+            label: "✎ 微调上一块",
+            primary: false,
+          });
+        }
+        actions.push({
+          act: "skipToCompile",
+          label: "跳到编译",
+          primary: false,
+        });
+        actions.push({
+          act: "confirmBlockIo",
+          label:
+            "✓ 确认无误，填充「" +
+            (curBlk ? curBlk.title : "本块") +
+            "」代码 →",
+          primary: true,
+        });
+      } else if (wf.step4Phase === "write_block") {
+        stageTitle =
+          "第 4/5 步 · 正在填充块 " +
+          blkNo +
+          "/" +
+          Math.max(1, totalBlk);
+        hintText = "正在填充当前功能块代码，写完后会自动汇报下一块的输入输出并暂停…";
+        actions.push({
+          act: "skipToCompile",
+          label: "直接进入编译",
+          primary: false,
+        });
+      } else {
+        stageTitle = "第 4/5 步 · 代码已填完，编译验证";
+        hintText = "所有功能块已完成！你可以自己编译，或点按钮让 AI 编译修错：";
+        if (wf.specRelPath) {
+          actions.push({
+            act: "openSpec",
+            label: "📄 spec.md",
+            primary: false,
+          });
+        }
+        actions.push({
+          act: "aiCompile",
+          label: "🛠 让 AI 编译并修错",
+          primary: false,
+        });
+        actions.push({
+          act: "startCodeReview",
+          label: "✓ 编译已通过，去独立查漏洞 →",
+          primary: true,
+        });
+      }
+    } else if (wf.step === 5) {
+      stageTitle = "第 5/5 步 · 独立 AI 审查代码漏洞";
+      hintText =
+        "独立审查员专门排查空指针、越界、漏释放与逻辑漏洞。有真漏洞可勾选带回修复，没问题即可收工：";
+      if (wf.viewingRole !== "main") {
+        actions.push({
+          act: "switchMain",
+          label: "⇄ 看主对话",
+          primary: false,
+        });
+      }
+      if (!wf.codeReviewSessionId) {
+        actions.push({
+          act: "startCodeReview",
+          label: "🛡 启动独立 AI 查代码漏洞 →",
+          primary: true,
+        });
+      } else {
+        const selCount = (wf.reviewItems || []).filter((it) =>
+          wfCheckedIds.has(it.id)
+        ).length;
+        actions.push({
+          act: "applyReviewItems",
+          label:
+            "↩ 勾选漏洞带回修复" + (selCount > 0 ? " (" + selCount + ")" : ""),
+          primary: false,
+        });
+        actions.push({
+          act: "finish",
+          label: "🎉 全部搞定，结束 5 步流",
+          primary: true,
+        });
+      }
+    }
+
+    let warnHtml = "";
+    if (wf.step === 2 && wf.step2WarnImplFiles && wf.step2WarnImplFiles.length > 0) {
+      warnHtml =
+        '<div class="wf-warn-banner">⚠️ 检测到本步修改了实现文件：<code>' +
+        escapeHtml(wf.step2WarnImplFiles.join(", ")) +
+        "</code>（第 2 步建议只改头文件/接口）</div>";
+    }
+
+    let blocksHtml = "";
+    if (wf.step === 4 && wf.blocks && wf.blocks.length > 0) {
+      blocksHtml =
+        '<div class="wf-blocks-row">' +
+        wf.blocks
+          .map((b, i) => {
+            const mark =
+              b.status === "done" ? "✓ " : b.status === "active" ? "● " : (i + 1) + ". ";
+            return (
+              '<span class="wf-block-pill ' +
+              escapeHtml(b.status) +
+              '" title="' +
+              escapeHtml(b.summary || b.title) +
+              '">' +
+              mark +
+              escapeHtml(b.title) +
+              "</span>"
+            );
+          })
+          .join("") +
+        "</div>";
+    }
+
+    let checklistHtml = "";
+    const revItems = wf.reviewItems || [];
+    if ((wf.step === 3 || wf.step === 5) && revItems.length > 0 && !state.isRunning) {
+      const allSelected = revItems.every((it) => wfCheckedIds.has(it.id));
+      checklistHtml =
+        '<div class="wf-checklist">' +
+        '<div class="wf-checklist-head">' +
+        "<span>挑刺问题清单（勾选你认可的项，可配下方输入框补充说明）</span>" +
+        '<button type="button" class="wf-check-toggle-all" id="wfToggleAllBtn">' +
+        (allSelected ? "清空选择" : "全选") +
+        "</button>" +
+        "</div>" +
+        '<div class="wf-checklist-body">' +
+        revItems
+          .map((it) => {
+            const checked = wfCheckedIds.has(it.id) ? " checked" : "";
+            return (
+              '<label class="wf-check-row">' +
+              '<input type="checkbox" data-wf-chk="' +
+              escapeHtml(it.id) +
+              '"' +
+              checked +
+              " />" +
+              "<span>" +
+              escapeHtml(it.text) +
+              "</span>" +
+              "</label>"
+            );
+          })
+          .join("") +
+        "</div>" +
+        "</div>";
+    }
+
+    const btnsHtml = actions
+      .map(
+        (a) =>
+          '<button type="button" class="wf-action-btn ' +
+          (a.primary ? "primary" : "secondary") +
+          '" data-wf-act="' +
+          escapeHtml(a.act) +
+          '"' +
+          (state.isRunning && a.act !== "openSpec" && a.act !== "switchMain"
+            ? " disabled"
+            : "") +
+          ">" +
+          escapeHtml(a.label) +
+          "</button>"
+      )
+      .join("");
+
+    workflowBar.innerHTML =
+      '<div class="wf-head">' +
+      '<div class="wf-head-left">' +
+      '<span class="wf-title">' +
+      escapeHtml(stageTitle) +
+      "</span>" +
+      lockTag +
+      "</div>" +
+      '<div class="wf-head-right">' +
+      '<div class="wf-steps-track">' +
+      stepDotsHtml +
+      "</div>" +
+      '<button type="button" class="wf-close-btn" id="wfExitBtn" title="退出 5 步研发流（恢复普通聊天）">×</button>' +
+      "</div>" +
+      "</div>" +
+      warnHtml +
+      blocksHtml +
+      '<div class="wf-hint">' +
+      (state.isRunning ? "⏳ AI 正在处理当前步骤，请稍候…" : escapeHtml(hintText)) +
+      "</div>" +
+      checklistHtml +
+      '<div class="wf-actions">' +
+      btnsHtml +
+      "</div>";
+
+    const exitBtn = document.getElementById("wfExitBtn");
+    if (exitBtn) {
+      exitBtn.addEventListener("click", () => {
+        vscode.postMessage({ type: "workflowAction", action: "exit" });
+      });
+    }
+
+    workflowBar.querySelectorAll("[data-wf-jump]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const targetStep = Number(btn.getAttribute("data-wf-jump"));
+        vscode.postMessage({
+          type: "workflowAction",
+          action: "jumpStep",
+          step: targetStep,
+        });
+      });
+    });
+
+    const toggleAllBtn = document.getElementById("wfToggleAllBtn");
+    if (toggleAllBtn) {
+      toggleAllBtn.addEventListener("click", () => {
+        const allSelected = revItems.every((it) => wfCheckedIds.has(it.id));
+        if (allSelected) {
+          revItems.forEach((it) => wfCheckedIds.delete(it.id));
+        } else {
+          revItems.forEach((it) => wfCheckedIds.add(it.id));
+        }
+        lastWorkflowSig = "";
+        renderWorkflowBar(state);
+      });
+    }
+
+    workflowBar.querySelectorAll("[data-wf-chk]").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const id = chk.getAttribute("data-wf-chk");
+        if (!id) return;
+        if (chk.checked) {
+          wfCheckedIds.add(id);
+        } else {
+          wfCheckedIds.delete(id);
+        }
+        lastWorkflowSig = "";
+        renderWorkflowBar(state);
+      });
+    });
+
+    workflowBar.querySelectorAll("[data-wf-act]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const act = btn.getAttribute("data-wf-act");
+        if (!act) return;
+        if (act === "applyReviewItems") {
+          const picked = revItems
+            .filter((it) => wfCheckedIds.has(it.id))
+            .map((it) => it.text);
+          const note = (promptInput.value || "").trim();
+          if (picked.length > 0 || note) {
+            promptInput.value = "";
+            autoResize();
+            updateSendVisual();
+          }
+          vscode.postMessage({
+            type: "workflowAction",
+            action: "applyReviewItems",
+            items: picked,
+            note,
+          });
+          return;
+        }
+        if (act === "confirmBlockIo") {
+          const note = (promptInput.value || "").trim();
+          if (note) {
+            promptInput.value = "";
+            autoResize();
+            updateSendVisual();
+          }
+          vscode.postMessage({
+            type: "workflowAction",
+            action: "confirmBlockIo",
+            note,
+          });
+          return;
+        }
+        vscode.postMessage({ type: "workflowAction", action: act });
+      });
+    });
+  }
+
   function renderPopovers(state) {
     renderQuotaPopover(state);
     renderServerPopover(state);
@@ -1705,10 +2161,17 @@ import { Marked, Renderer } from "marked";
     statusBtn.title =
       (pName ? pName + " · " : "") + (state.bridge.detail || "") + "（点击切换服务器或重连）";
 
-    // 底部权限/模型胶囊
+    // 底部权限/模型胶囊（若 5 步流当前步骤强制只读，直观显示临时只读锁提示）
     const activePerm = PERM_OPTIONS.find((p) => p.value === state.permissionMode) || PERM_OPTIONS[0];
-    permBtn.className = "pill-btn " + activePerm.cls;
-    permBtnLabel.textContent = activePerm.short;
+    if (state.workflow && state.workflow.active && state.workflow.enforcedReadOnly) {
+      permBtn.className = "pill-btn mode-plan";
+      permBtnLabel.textContent = "🔒 Plan (本步只读)";
+      permBtn.title = "当前工作流步骤自动锁定只读以防抢跑，进入写接口/写代码步骤后自动恢复原权限";
+    } else {
+      permBtn.className = "pill-btn " + activePerm.cls;
+      permBtnLabel.textContent = activePerm.short;
+      permBtn.title = "切换权限模式";
+    }
 
     const activeModelList =
       Array.isArray(state.modelOptions) && state.modelOptions.length > 0
@@ -1721,15 +2184,35 @@ import { Marked, Renderer } from "marked";
     modelBtnLabel.textContent = activeModel.short + effortSuffix;
 
     if (promptInput) {
-      promptInput.placeholder =
-        state.engine === "antigravity"
-          ? "Ask Antigravity anything... (Enter 发送，Shift+Enter 换行，输入 / 调 Skill)"
-          : "Ask Claude anything... (Enter 发送，Shift+Enter 换行，输入 / 调 Skill)";
+      if (state.workflow && state.workflow.active) {
+        const wf = state.workflow;
+        if (wf.step === 1) {
+          promptInput.placeholder = "第1步(只读)：输入需求细节或回答 AI 追问；满意后点上方「定稿保存 spec.md」...";
+        } else if (wf.step === 2) {
+          promptInput.placeholder = "第2步(仅改头文件)：打字调整接口或结构体；满意后点上方「提交给独立 AI 挑刺」...";
+        } else if (wf.step === 3) {
+          promptInput.placeholder = "第3步(独立审接口)：勾选上方意见后可在此写补充修改要求，或直接追问审查员...";
+        } else if (wf.step === 4 && wf.step4Phase === "confirm_io") {
+          promptInput.placeholder = "第4步(待确认)：想改本块输入/输出直接打字；没问题直接点上方「确认填充代码」...";
+        } else if (wf.step === 4 && wf.step4Phase === "compile") {
+          promptInput.placeholder = "第4步(编译)：可粘贴编译报错让 AI 修，编过了点上方「去独立查漏洞」...";
+        } else if (wf.step === 5) {
+          promptInput.placeholder = "第5步(独立查漏洞)：可勾选真漏洞并补充修复说明，没问题点「结束 5 步流」...";
+        } else {
+          promptInput.placeholder = "补充当前步骤要求... (Enter 发送，Shift+Enter 换行)";
+        }
+      } else {
+        promptInput.placeholder =
+          state.engine === "antigravity"
+            ? "Ask Antigravity anything... (Enter 发送，输入 /flow 开启 5 步研发流)"
+            : "Ask Claude anything... (Enter 发送，输入 /flow 开启 5 步研发流)";
+      }
     }
 
     updateSendVisual();
     renderPopovers(state);
     renderCacheAlert(state);
+    renderWorkflowBar(state);
 
     const msgs = (state.activeSession && state.activeSession.messages) || [];
     const totalCount =

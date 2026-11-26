@@ -4,6 +4,7 @@ import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 import { getActiveWorkspacePath } from "./config";
+import { DevWorkflowState, WorkflowSessionLink } from "./workflowManager";
 
 /** 附加到对话的本地上下文（文件或代码选区） */
 export interface ContextAttachment {
@@ -42,6 +43,8 @@ export interface ChatMessage {
     model?: string;
     isError?: boolean;
     failCount?: number;
+    /** 工作流自动生成的底层完整提示词（避免长篇审查快照撑爆聊天气泡） */
+    workflowRawPrompt?: string;
   };
   timestamp: number;
 }
@@ -91,6 +94,10 @@ export interface ChatSession {
   pinnedAt?: number;
   /** 用户手动重命名后锁定标题，避免首条消息自动覆盖 */
   titleLocked?: boolean;
+  /** 5 步研发工作流状态（挂载于主研发会话） */
+  workflow?: DevWorkflowState;
+  /** 独立审查会话指向主研发会话的关联信息 */
+  workflowLink?: WorkflowSessionLink;
   createdAt: number;
   updatedAt: number;
   messages: ChatMessage[];
