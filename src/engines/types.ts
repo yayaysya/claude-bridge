@@ -34,10 +34,23 @@ export interface EngineModelOption {
   desc: string;
 }
 
+/** 单张待发送给远程 AI 引擎的图片数据 */
+export interface AgentImageInput {
+  /** 图片展示名或原文件名 */
+  label: string;
+  /** 图片 MIME 类型（如 image/png、image/jpeg、image/webp） */
+  mimeType: string;
+  /** 经前端瘦身压缩后的纯 Base64 字节串（不含 data: 前缀） */
+  base64: string;
+  /** 本地缓存文件绝对路径（~/.claude-bridge/images/...） */
+  localPath: string;
+}
+
 /** 单轮远程对话参数 */
 export interface AgentRunTurnParams {
   cfg: BridgeConfig;
   prompt: string;
+  images?: AgentImageInput[];
   claudeSessionId?: string;
   assistantMsg: ChatMessage;
   callbacks: AgentRunCallbacks;

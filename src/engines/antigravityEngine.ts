@@ -349,9 +349,10 @@ export class AntigravityEngine implements IAgentEngine {
 
   /** 发起一轮流式远程 Antigravity 对话 */
   public runTurn(params: AgentRunTurnParams): AgentRunHandle {
-    const { cfg, prompt, claudeSessionId, assistantMsg, callbacks } = params;
+    const { cfg, prompt, images, claudeSessionId, assistantMsg, callbacks } = params;
     this.abort();
 
+    const hasImages = Array.isArray(images) && images.length > 0;
     const agyBin = shellQuote(resolveRemoteCliPath(cfg));
     const agyArgs: string[] = [
       agyBin,
@@ -360,6 +361,8 @@ export class AntigravityEngine implements IAgentEngine {
       "--output-format",
       "stream-json",
     ];
+
+    const extraReadAllow = hasImages ? ["read_file(/tmp/duduniao-images/*)"] : [];
 
     // 权限模式与安全边界：始终禁掉远程 VPS 写入和命令执行，强制走本地 devspace MCP
     if (cfg.permissionMode === "plan") {
@@ -370,6 +373,7 @@ export class AntigravityEngine implements IAgentEngine {
             "mcp(devspace/open_workspace)",
             "mcp(devspace/read)",
             "mcp(devspace/show_changes)",
+            ...extraReadAllow,
           ],
           deny: ["write_file(*)", "command(*)"],
         },
@@ -382,6 +386,7 @@ export class AntigravityEngine implements IAgentEngine {
             "mcp(devspace/open_workspace)",
             "mcp(devspace/read)",
             "mcp(devspace/show_changes)",
+            ...extraReadAllow,
           ],
           deny: ["write_file(*)", "command(*)"],
         },
@@ -392,7 +397,7 @@ export class AntigravityEngine implements IAgentEngine {
       agyArgs.push("--dangerously-skip-permissions");
       const devspaceOnlySettings = JSON.stringify({
         permissions: {
-          allow: ["mcp(devspace/*)"],
+          allow: ["mcp(devspace/*)", ...extraReadAllow],
           deny: ["write_file(*)", "command(*)"],
         },
       });
@@ -429,19 +434,72 @@ export class AntigravityEngine implements IAgentEngine {
       remoteCmd,
     ];
 
-    this.output.appendLine(
-      `[Antigravity] 发送远程请求 (mode=${cfg.permissionMode}, model=${safeModel || "default"}, resume=${claudeSessionId ? "yes" : "no"})`
-    );
-
-    const child = spawn("ssh", sshArgs, {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    this.activeChild = child;
-
     let aborted = false;
     let stdoutBuffer = "";
     let stderrText = "";
     let sawToolSinceLastText = false;
+
+    const uploadImagesToRemote = async (): Promise<string[]> => {
+      if (!hasImages || !images) {
+        return [];
+      }
+      const remotePaths: string[] = [];
+      for (let i = 0; i < images.length; i++) {
+        if (aborted) {
+          break;
+        }
+        const img = images[i];
+        const ext = img.mimeType.includes("jpeg")
+          ? "jpg"
+          : img.mimeType.includes("webp")
+            ? "webp"
+            : img.mimeType.includes("gif")
+              ? "gif"
+              : "png";
+        const remoteFile = `/tmp/duduniao-images/img_${Date.now()}_${i}.${ext}`;
+        const uploadCmd = `mkdir -p /tmp/duduniao-images && find /tmp/duduniao-images -type f -mmin +720 -delete 2>/dev/null; cat > ${shellQuote(remoteFile)}`;
+        const upArgs = [
+          ...buildBaseSshArgs(cfg, { batchMode: true }),
+          `${cfg.sshUser}@${cfg.sshHost}`,
+          uploadCmd,
+        ];
+        const ok = await new Promise<boolean>((resolveUpload) => {
+          const upChild = spawn("ssh", upArgs, { stdio: ["pipe", "ignore", "pipe"] });
+          upChild.on("error", () => resolveUpload(false));
+          upChild.on("close", (code) => resolveUpload(code === 0));
+          upChild.stdin?.write(Buffer.from(img.base64, "base64"));
+          upChild.stdin?.end();
+        });
+        if (ok) {
+          remotePaths.push(`${remoteFile} (${img.label})`);
+        }
+      }
+      return remotePaths;
+    };
+
+    const startTurn = async (): Promise<void> => {
+      if (hasImages) {
+        const uploaded = await uploadImagesToRemote();
+        if (aborted) {
+          assistantMsg.text = "_(已手动停止)_";
+          callbacks.onUpdate();
+          return;
+        }
+        if (uploaded.length > 0) {
+          const imgLines = uploaded.map((p) => `- ${p}`).join("\n");
+          effectivePrompt = `[User attached image(s) uploaded to remote temp path for visual inspection:\n${imgLines}\nPlease call read_file on these image path(s) first to visually inspect them before answering.]\n\n${effectivePrompt}`;
+        }
+      }
+
+      this.output.appendLine(
+        `[Antigravity] 发送远程请求 (mode=${cfg.permissionMode}, model=${safeModel || "default"}, resume=${claudeSessionId ? "yes" : "no"}, images=${hasImages ? images!.length : 0})`
+      );
+
+      const child = spawn("ssh", sshArgs, {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      this.activeChild = child;
+    };
 
     const handleLine = (rawLine: string) => {
       const line = rawLine.trim();
@@ -624,62 +682,71 @@ export class AntigravityEngine implements IAgentEngine {
       }
     };
 
-    const promise = new Promise<void>((resolve) => {
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdoutBuffer += chunk.toString("utf8");
-        const lines = stdoutBuffer.split(/\r?\n/);
-        stdoutBuffer = lines.pop() ?? "";
-        for (const line of lines) {
-          handleLine(line);
-        }
-      });
+    const promise = startTurn().then(
+      () =>
+        new Promise<void>((resolve) => {
+          const child = this.activeChild;
+          if (!child || aborted) {
+            resolve();
+            return;
+          }
 
-      child.stderr?.on("data", (chunk: Buffer) => {
-        const text = chunk.toString("utf8");
-        stderrText += text;
-        if (text.trim()) {
-          this.output.appendLine(`[Antigravity stderr] ${text.trim()}`);
-        }
-      });
+          child.stdout?.on("data", (chunk: Buffer) => {
+            stdoutBuffer += chunk.toString("utf8");
+            const lines = stdoutBuffer.split(/\r?\n/);
+            stdoutBuffer = lines.pop() ?? "";
+            for (const line of lines) {
+              handleLine(line);
+            }
+          });
 
-      child.on("error", (err) => {
-        if (this.activeChild === child) {
-          this.activeChild = undefined;
-        }
-        assistantMsg.text =
-          assistantMsg.text || `启动远程 SSH 失败：${err.message}`;
-        assistantMsg.meta = { ...assistantMsg.meta, isError: true };
-        callbacks.onUpdate();
-        resolve();
-      });
+          child.stderr?.on("data", (chunk: Buffer) => {
+            const text = chunk.toString("utf8");
+            stderrText += text;
+            if (text.trim()) {
+              this.output.appendLine(`[Antigravity stderr] ${text.trim()}`);
+            }
+          });
 
-      child.on("close", (code) => {
-        if (stdoutBuffer.trim()) {
-          handleLine(stdoutBuffer);
-        }
-        if (this.activeChild === child) {
-          this.activeChild = undefined;
-        }
-        if (aborted) {
-          assistantMsg.text = assistantMsg.text
-            ? `${assistantMsg.text}\n\n_(已手动停止)_`
-            : "_(已手动停止)_";
-        } else if (code !== 0 && !assistantMsg.text.trim()) {
-          const reason = stderrText.trim() || `SSH / Antigravity 进程退出码 ${code}`;
-          assistantMsg.text = `执行失败：${reason}`;
-          assistantMsg.meta = { ...assistantMsg.meta, isError: true };
-        }
-        callbacks.onUpdate();
-        resolve();
-      });
+          child.on("error", (err) => {
+            if (this.activeChild === child) {
+              this.activeChild = undefined;
+            }
+            assistantMsg.text =
+              assistantMsg.text || `启动远程 SSH 失败：${err.message}`;
+            assistantMsg.meta = { ...assistantMsg.meta, isError: true };
+            callbacks.onUpdate();
+            resolve();
+          });
 
-      const userEvent = JSON.stringify({
-        event: "user",
-        message: { content: effectivePrompt },
-      });
-      child.stdin?.write(`${userEvent}\n`, "utf8");
-      child.stdin?.end();
-    });
+          child.on("close", (code) => {
+            if (stdoutBuffer.trim()) {
+              handleLine(stdoutBuffer);
+            }
+            if (this.activeChild === child) {
+              this.activeChild = undefined;
+            }
+            if (aborted) {
+              assistantMsg.text = assistantMsg.text
+                ? `${assistantMsg.text}\n\n_(已手动停止)_`
+                : "_(已手动停止)_";
+            } else if (code !== 0 && !assistantMsg.text.trim()) {
+              const reason = stderrText.trim() || `SSH / Antigravity 进程退出码 ${code}`;
+              assistantMsg.text = `执行失败：${reason}`;
+              assistantMsg.meta = { ...assistantMsg.meta, isError: true };
+            }
+            callbacks.onUpdate();
+            resolve();
+          });
+
+          const userEvent = JSON.stringify({
+            event: "user",
+            message: { content: effectivePrompt },
+          });
+          child.stdin?.write(`${userEvent}\n`, "utf8");
+          child.stdin?.end();
+        })
+    );
 
     return {
       promise,

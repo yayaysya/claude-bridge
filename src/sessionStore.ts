@@ -6,15 +6,19 @@ import * as vscode from "vscode";
 import { getActiveWorkspacePath } from "./config";
 import { DevWorkflowState, WorkflowSessionLink } from "./workflowManager";
 
-/** 附加到对话的本地上下文（文件或代码选区） */
+/** 附加到对话的本地上下文（文件、代码选区或图片截图） */
 export interface ContextAttachment {
   id: string;
-  type: "file" | "selection";
+  type: "file" | "selection" | "image";
   filePath: string;
   label: string;
   startLine?: number;
   endLine?: number;
   content?: string;
+  /** 图片 MIME 类型（仅 type === "image" 时存在） */
+  mimeType?: string;
+  /** 仅用于 Webview 渲染缩略图的安全访问 URI（运行时动态填充，不落盘） */
+  previewUri?: string;
 }
 
 /** 单次工具调用记录（用于前端折叠卡片展示） */

@@ -18,6 +18,7 @@ import {
 } from "./sessionStore";
 import { AntigravityEngine } from "./engines/antigravityEngine";
 import {
+  AgentImageInput,
   AgentRunCallbacks,
   AgentRunHandle,
   EngineModelOption,
@@ -364,6 +365,8 @@ export class ClaudeClient {
           parts.push(
             `[File Selection] ${att.filePath}${range}\n\`\`\`\n${att.content}\n\`\`\``
           );
+        } else if (att.type === "image") {
+          parts.push(`[Attached Image] ${att.label}`);
         } else {
           parts.push(`[File Path] ${att.filePath}`);
         }
@@ -382,17 +385,19 @@ export class ClaudeClient {
   public runTurn(params: {
     cfg: BridgeConfig;
     prompt: string;
+    images?: AgentImageInput[];
     claudeSessionId?: string;
     assistantMsg: ChatMessage;
     callbacks: ClaudeRunCallbacks;
   }): ClaudeRunHandle {
-    const { cfg, prompt, claudeSessionId, assistantMsg, callbacks } = params;
+    const { cfg, prompt, images, claudeSessionId, assistantMsg, callbacks } = params;
     this.abort();
 
     if (normalizeEngineType(cfg.engine) === "antigravity") {
       return this.antigravityEngine.runTurn(params);
     }
 
+    const hasImages = Array.isArray(images) && images.length > 0;
     const claudeArgs: string[] = [
       shellQuote(resolveRemoteCliPath(cfg)),
       "-p",
@@ -403,6 +408,10 @@ export class ClaudeClient {
       "--permission-mode",
       shellQuote(cfg.permissionMode),
     ];
+
+    if (hasImages) {
+      claudeArgs.push("--input-format", "stream-json");
+    }
 
     if (cfg.model) {
       claudeArgs.push("--model", shellQuote(cfg.model));
@@ -781,8 +790,28 @@ export class ClaudeClient {
         resolve();
       });
 
-      // 通过 stdin 传入 Prompt 并立即关闭，避免 3 秒 stdin 等待提示与命令行长度限制
-      child.stdin?.write(prompt, "utf8");
+      // 含图片附件时走官方 stream-json 多模态协议；纯文本继续走原纯文本 stdin
+      if (hasImages && images) {
+        const contentBlocks: Array<Record<string, unknown>> = images.map((img) => ({
+          type: "image",
+          source: {
+            type: "base64",
+            media_type: img.mimeType,
+            data: img.base64,
+          },
+        }));
+        contentBlocks.push({ type: "text", text: prompt });
+        const streamPayload = JSON.stringify({
+          type: "user",
+          message: {
+            role: "user",
+            content: contentBlocks,
+          },
+        });
+        child.stdin?.write(`${streamPayload}\n`, "utf8");
+      } else {
+        child.stdin?.write(prompt, "utf8");
+      }
       child.stdin?.end();
     });
 

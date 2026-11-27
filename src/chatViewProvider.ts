@@ -1,9 +1,11 @@
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import * as crypto from "crypto";
 import * as vscode from "vscode";
 import { BridgeManager } from "./bridgeManager";
 import { ClaudeClient, ClaudeRunHandle } from "./claudeClient";
+import { AgentImageInput } from "./engines/types";
 import {
   ChatTheme,
   EffortLevel,
@@ -73,6 +75,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private isRefreshingQuota = false;
   private lastAutoQuotaAt = 0;
   private static readonly AUTO_QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
+  private static readonly IMAGE_CACHE_DIR = path.join(os.homedir(), ".claude-bridge", "images");
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -111,11 +114,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   public resolveWebviewView(webviewView: vscode.WebviewView): void {
     this.view = webviewView;
+    fs.mkdirSync(ChatViewProvider.IMAGE_CACHE_DIR, { recursive: true });
     webviewView.webview.options = {
       enableScripts: true,
       localResourceRoots: [
         vscode.Uri.joinPath(this.extensionUri, "media"),
         vscode.Uri.joinPath(this.extensionUri, "dist"),
+        vscode.Uri.file(ChatViewProvider.IMAGE_CACHE_DIR),
       ],
     };
     webviewView.webview.html = this.renderHtml(webviewView.webview);
@@ -218,7 +223,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const loadedStartIndex = Math.max(0, totalMessages - this.visibleMessageCount);
     const slicedActiveSession = {
       ...activeSession,
-      messages: activeSession.messages.slice(loadedStartIndex),
+      messages: activeSession.messages.slice(loadedStartIndex).map((m) =>
+        m.attachments && m.attachments.length > 0
+          ? { ...m, attachments: this.decorateAttachmentsForWebview(m.attachments) }
+          : m
+      ),
     };
 
     const activeProfileQuota = allQuotas[activeProfile.id] ?? null;
@@ -342,7 +351,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         anyRunning,
         runningSessionId: anyRunning ? this.runningSessionId ?? null : null,
         streamingMessageId: isCurrentTabRunning ? this.streamingMessageId ?? null : null,
-        attachments: activeSession.draftAttachments ?? [],
+        attachments: this.decorateAttachmentsForWebview(activeSession.draftAttachments ?? []),
         activeSession: slicedActiveSession,
         totalMessageCount: totalMessages,
         loadedStartIndex,
@@ -637,6 +646,46 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       case "addSelection":
         await vscode.commands.executeCommand("claudeBridge.sendSelection");
         break;
+
+      case "pickFilesOrImages": {
+        const picked = await vscode.window.showOpenDialog({
+          canSelectMany: true,
+          canSelectFiles: true,
+          canSelectFolders: false,
+          openLabel: "附加到对话",
+          title: "选择要附加的图片或本地文件",
+        });
+        if (picked && picked.length > 0) {
+          for (const uri of picked) {
+            await this.attachLocalPath(uri.fsPath);
+          }
+        }
+        break;
+      }
+
+      case "addImageAttachment": {
+        const name = String(msg.name ?? "截图.png");
+        const mimeType = String(msg.mimeType ?? "image/png");
+        const base64 = String(msg.base64 ?? "");
+        if (!base64) {
+          return;
+        }
+        await this.saveAndAttachPastedImage(name, mimeType, base64);
+        break;
+      }
+
+      case "addDroppedPaths": {
+        const uris = Array.isArray(msg.uris)
+          ? msg.uris.map((u) => String(u).trim()).filter(Boolean)
+          : [];
+        for (const rawUri of uris) {
+          const resolved = await this.resolveLocalFileUri(rawUri);
+          if (resolved) {
+            await this.attachLocalPath(resolved.fsPath);
+          }
+        }
+        break;
+      }
 
       case "removeAttachment": {
         const attId = String(msg.id ?? "");
@@ -946,6 +995,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       attachments,
       this.mergeHandoffIntoContext(session, contextBlock)
     );
+    const imagePayloads = this.loadImagePayloads(attachments);
 
     let lastPushAt = 0;
     const throttledSync = (force = false) => {
@@ -962,6 +1012,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const handle = this.claude.runTurn({
       cfg: effectiveCfg,
       prompt: fullPrompt,
+      images: imagePayloads.length > 0 ? imagePayloads : undefined,
       claudeSessionId: canResumeRemote ? session.claudeSessionId : undefined,
       assistantMsg,
       callbacks: {
@@ -1500,7 +1551,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}' ${webview.cspSource};" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${webview.cspSource} data: blob:; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}' ${webview.cspSource};" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DuDuNiao · 渡渡鸟</title>
   <link rel="stylesheet" href="${cssUri}" />
@@ -1611,6 +1662,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                 <path d="M5 5v14"/>
               </svg>
             </button>
+            <button id="pickFileBtn" class="icon-btn" title="选择本地图片或文件（也支持直接 Ctrl+V 粘贴截图或拖拽文件）">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="5" width="18" height="14" rx="2"/>
+                <circle cx="8.5" cy="10" r="1.5"/>
+                <path d="M21 15l-4.5-4.5L9 18"/>
+              </svg>
+            </button>
             <button id="attachBtn" class="icon-btn" title="引用当前文件或选中代码">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="12" cy="12" r="4"/>
@@ -1631,6 +1689,146 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   <script nonce="${nonce}" src="${jsUri}"></script>
 </body>
 </html>`;
+  }
+
+  /** 为发往前端的图片附件补充 Webview 安全缩略图 URI（不修改原始落盘对象） */
+  private decorateAttachmentsForWebview(
+    attachments: ContextAttachment[]
+  ): ContextAttachment[] {
+    if (!this.view || attachments.length === 0) {
+      return attachments;
+    }
+    return attachments.map((att) => {
+      if (att.type !== "image" || !att.filePath || !fs.existsSync(att.filePath)) {
+        return att;
+      }
+      return {
+        ...att,
+        previewUri: this.view!.webview
+          .asWebviewUri(vscode.Uri.file(att.filePath))
+          .toString(),
+      };
+    });
+  }
+
+  /** 将粘贴/拖入的图片 Base64 写入本地缓存目录并挂为图片附件 */
+  private async saveAndAttachPastedImage(
+    rawName: string,
+    mimeType: string,
+    base64: string
+  ): Promise<void> {
+    const allowedMime = /^image\/(png|jpeg|jpg|webp|gif)$/i.test(mimeType)
+      ? mimeType.toLowerCase().replace("image/jpg", "image/jpeg")
+      : "image/png";
+    const buf = Buffer.from(base64, "base64");
+    if (buf.length === 0) {
+      return;
+    }
+    if (buf.length > 5 * 1024 * 1024) {
+      vscode.window.showWarningMessage("图片压缩后仍超过 5MB，建议裁剪后再粘贴。");
+      return;
+    }
+
+    fs.mkdirSync(ChatViewProvider.IMAGE_CACHE_DIR, { recursive: true });
+    const ext =
+      allowedMime === "image/jpeg"
+        ? ".jpg"
+        : allowedMime === "image/webp"
+          ? ".webp"
+          : allowedMime === "image/gif"
+            ? ".gif"
+            : ".png";
+    const stamp = Date.now();
+    const rand = Math.random().toString(36).slice(2, 6);
+    const cachePath = path.join(
+      ChatViewProvider.IMAGE_CACHE_DIR,
+      `img_${stamp}_${rand}${ext}`
+    );
+    fs.writeFileSync(cachePath, buf);
+
+    const safeLabel =
+      rawName.replace(/[/\\]/g, "").trim() ||
+      `截图_${new Date(stamp).toTimeString().slice(0, 8).replace(/:/g, "")}${ext}`;
+    await this.addContextAttachment({
+      id: `img_${stamp}_${rand}`,
+      type: "image",
+      filePath: cachePath,
+      label: safeLabel,
+      mimeType: allowedMime,
+    });
+  }
+
+  /** 按本地文件路径识别为图片或普通代码文件并挂为附件 */
+  private async attachLocalPath(fsPath: string): Promise<void> {
+    if (!fsPath || !fs.existsSync(fsPath)) {
+      return;
+    }
+    const stat = fs.statSync(fsPath);
+    if (!stat.isFile()) {
+      return;
+    }
+    const ext = path.extname(fsPath).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".webp": "image/webp",
+      ".gif": "image/gif",
+    };
+    const imageMime = mimeMap[ext];
+    if (imageMime) {
+      if (stat.size > 5 * 1024 * 1024) {
+        vscode.window.showWarningMessage(
+          `图片 ${path.basename(fsPath)} 超过 5MB，请压缩后或用截图工具粘贴（粘贴会自动瘦身）。`
+        );
+        return;
+      }
+      fs.mkdirSync(ChatViewProvider.IMAGE_CACHE_DIR, { recursive: true });
+      const cachePath = path.join(
+        ChatViewProvider.IMAGE_CACHE_DIR,
+        `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}${ext}`
+      );
+      fs.copyFileSync(fsPath, cachePath);
+      await this.addContextAttachment({
+        id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        type: "image",
+        filePath: cachePath,
+        label: path.basename(fsPath),
+        mimeType: imageMime,
+      });
+      return;
+    }
+
+    await this.addContextAttachment({
+      id: `file_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      type: "file",
+      filePath: fsPath,
+      label: path.basename(fsPath),
+    });
+  }
+
+  /** 读取当前消息附件中的所有图片文件为 Base64 传输载荷 */
+  private loadImagePayloads(attachments: ContextAttachment[]): AgentImageInput[] {
+    const list: AgentImageInput[] = [];
+    for (const att of attachments) {
+      if (att.type !== "image" || !att.filePath || !fs.existsSync(att.filePath)) {
+        continue;
+      }
+      try {
+        const buf = fs.readFileSync(att.filePath);
+        if (buf.length > 0 && buf.length <= 5 * 1024 * 1024) {
+          list.push({
+            label: att.label,
+            mimeType: att.mimeType || "image/png",
+            base64: buf.toString("base64"),
+            localPath: att.filePath,
+          });
+        }
+      } catch {
+        // 忽略读取失败的图片
+      }
+    }
+    return list;
   }
 
   /** 解析当前会话（主会话或关联审查会话）所属的 5 步工作流上下文 */

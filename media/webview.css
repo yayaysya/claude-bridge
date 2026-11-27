@@ -2761,3 +2761,58 @@ textarea#promptInput::placeholder {
 .wf-action-btn.secondary:hover:not(:disabled) {
   background: var(--surface-hover);
 }
+
+/* ===== 粘贴图片缩略图与拖拽高亮 ===== */
+.composer-card.drag-over {
+  border-color: var(--claude-orange);
+  box-shadow: 0 0 0 2px var(--claude-orange-soft);
+}
+
+.image-chip {
+  padding: 2px 6px 2px 3px;
+  gap: 5px;
+}
+
+.img-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.img-chip-thumb {
+  width: 24px;
+  height: 24px;
+  object-fit: cover;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  display: block;
+}
+
+.img-chip-name {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg-img-card {
+  display: inline-block;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  cursor: pointer;
+  transition: opacity 0.12s, transform 0.12s;
+}
+
+.msg-img-card:hover {
+  opacity: 0.92;
+  transform: scale(1.02);
+}
+
+.msg-img-thumb {
+  display: block;
+  max-width: 180px;
+  max-height: 120px;
+  object-fit: cover;
+}

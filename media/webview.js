@@ -609,9 +609,186 @@ import { Marked, Renderer } from "marked";
     togglePopover("settings");
   });
 
+  const pickFileBtn = document.getElementById("pickFileBtn");
+  if (pickFileBtn) {
+    pickFileBtn.addEventListener("click", () => {
+      vscode.postMessage({ type: "pickFilesOrImages" });
+    });
+  }
+
   document.getElementById("attachBtn").addEventListener("click", () => {
     const hasSel = currentState && currentState.activeEditor && currentState.activeEditor.hasSelection;
     vscode.postMessage({ type: hasSel ? "addSelection" : "addCurrentFile" });
+  });
+
+  /** 将剪贴板或拖拽进来的图片自动按 Claude 推荐尺寸（长边<=1568px）瘦身后发给后端缓存 */
+  function ingestImageFile(file) {
+    if (!file || !file.type || !file.type.startsWith("image/")) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || "");
+      if (!dataUrl.startsWith("data:")) return;
+
+      const sendRaw = (mime, b64) => {
+        const nowStr = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
+        const ext = mime.includes("jpeg")
+          ? ".jpg"
+          : mime.includes("webp")
+            ? ".webp"
+            : mime.includes("gif")
+              ? ".gif"
+              : ".png";
+        const name =
+          file.name && file.name !== "image.png"
+            ? file.name
+            : "截图_" + nowStr + ext;
+        vscode.postMessage({
+          type: "addImageAttachment",
+          name,
+          mimeType: mime,
+          base64: b64,
+        });
+      };
+
+      // GIF 保留原图不走 Canvas，避免丢失帧信息
+      if (file.type === "image/gif") {
+        const b64 = dataUrl.split(",")[1] || "";
+        if (b64) sendRaw("image/gif", b64);
+        return;
+      }
+
+      const img = new Image();
+      img.onload = () => {
+        const MAX_SIDE = 1568;
+        let w = img.naturalWidth || img.width;
+        let h = img.naturalHeight || img.height;
+        const needResize = w > MAX_SIDE || h > MAX_SIDE;
+        if (!needResize && file.size <= 700 * 1024) {
+          const b64 = dataUrl.split(",")[1] || "";
+          if (b64) sendRaw(file.type || "image/png", b64);
+          return;
+        }
+        if (needResize) {
+          const ratio = MAX_SIDE / Math.max(w, h);
+          w = Math.max(1, Math.round(w * ratio));
+          h = Math.max(1, Math.round(h * ratio));
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          const b64 = dataUrl.split(",")[1] || "";
+          if (b64) sendRaw(file.type || "image/png", b64);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        // 优先保留清晰 PNG；若体积仍超 ~650KB 则铺白底转高质量 JPEG 省 5h 额度
+        let outUrl = canvas.toDataURL("image/png");
+        let outMime = "image/png";
+        if (outUrl.length > 900 * 1024) {
+          ctx.globalCompositeOperation = "destination-over";
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, w, h);
+          outUrl = canvas.toDataURL("image/jpeg", 0.86);
+          outMime = "image/jpeg";
+        }
+        const b64 = outUrl.split(",")[1] || "";
+        if (b64) sendRaw(outMime, b64);
+      };
+      img.onerror = () => {
+        const b64 = dataUrl.split(",")[1] || "";
+        if (b64) sendRaw(file.type || "image/png", b64);
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  // 支持直接 Ctrl+V 粘贴截图/图片到输入框（侧边栏内任意非搜索输入框位置均可触发）
+  document.addEventListener("paste", (e) => {
+    const activeEl = document.activeElement;
+    if (
+      activeEl &&
+      activeEl.tagName === "INPUT" &&
+      activeEl !== promptInput
+    ) {
+      return;
+    }
+    const dt = e.clipboardData;
+    if (!dt || !dt.items) return;
+    const imageFiles = [];
+    for (let i = 0; i < dt.items.length; i++) {
+      const item = dt.items[i];
+      if (item.kind === "file" && item.type && item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) imageFiles.push(f);
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      imageFiles.forEach((f) => ingestImageFile(f));
+      promptInput.focus();
+    }
+  });
+
+  // 支持拖拽图片或文件到聊天区/输入框（VS Code 文件树按住 Shift 拖入，或从系统文件夹直接拖入）
+  const composerCardEl = document.querySelector(".composer-card");
+  let dragDepth = 0;
+  document.addEventListener("dragenter", (e) => {
+    if (!e.dataTransfer) return;
+    e.preventDefault();
+    dragDepth += 1;
+    if (composerCardEl) composerCardEl.classList.add("drag-over");
+  });
+  document.addEventListener("dragover", (e) => {
+    if (!e.dataTransfer) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  });
+  document.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0 && composerCardEl) {
+      composerCardEl.classList.remove("drag-over");
+    }
+  });
+  document.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    if (composerCardEl) composerCardEl.classList.remove("drag-over");
+    const dt = e.dataTransfer;
+    if (!dt) return;
+
+    let handledImage = false;
+    if (dt.files && dt.files.length > 0) {
+      for (let i = 0; i < dt.files.length; i++) {
+        const f = dt.files[i];
+        if (f && f.type && f.type.startsWith("image/")) {
+          ingestImageFile(f);
+          handledImage = true;
+        }
+      }
+    }
+
+    const uriRaw =
+      dt.getData("application/vnd.code.uri-list") ||
+      dt.getData("text/uri-list") ||
+      "";
+    const uris = uriRaw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("#"));
+    if (uris.length > 0 && !handledImage) {
+      vscode.postMessage({ type: "addDroppedPaths", uris });
+    } else if (uris.length > 0 && handledImage) {
+      // 若同时拖入了图片和普通代码文件，仅把非图片路径交给后端
+      const nonImgUris = uris.filter(
+        (u) => !/\.(png|jpe?g|webp|gif)(\?.*)?$/i.test(u)
+      );
+      if (nonImgUris.length > 0) {
+        vscode.postMessage({ type: "addDroppedPaths", uris: nonImgUris });
+      }
+    }
   });
 
   function updateSendVisual() {
@@ -2264,6 +2441,20 @@ import { Marked, Renderer } from "marked";
 
     const atts = state.attachments || [];
     atts.forEach((att) => {
+      if (att.type === "image") {
+        const thumb = att.previewUri
+          ? '<img class="img-chip-thumb" src="' + escapeHtml(att.previewUri) + '" alt="' + escapeHtml(att.label) + '" />'
+          : '<span class="img-chip-icon">🖼</span>';
+        ctxHtml +=
+          '<span class="file-chip image-chip">' +
+          '<span class="file-chip-label img-chip-main" data-open-file="' + escapeHtml(att.filePath) + '" title="点击查看原图：' + escapeHtml(att.label) + '">' +
+          thumb +
+          '<span class="img-chip-name">' + escapeHtml(att.label) + "</span>" +
+          "</span>" +
+          '<button class="file-chip-x" data-rm-att="' + escapeHtml(att.id) + '" title="移除">×</button>' +
+          "</span>";
+        return;
+      }
       ctxHtml +=
         '<span class="file-chip">' +
         '<span class="file-chip-label" data-open-file="' + escapeHtml(att.filePath) + '" data-open-line="' + (att.startLine || "") + '" title="' + escapeHtml(att.filePath) + '">' + escapeHtml(att.label) + "</span>" +
@@ -2580,6 +2771,8 @@ import { Marked, Renderer } from "marked";
       "|" +
       (m.tools ? m.tools.length : 0) +
       "|" +
+      (m.attachments ? m.attachments.length : 0) +
+      "|" +
       (m.meta ? JSON.stringify(m.meta) : "") +
       "|" +
       (isErr && anyRunning ? "1" : "0");
@@ -2603,8 +2796,32 @@ import { Marked, Renderer } from "marked";
         attHtml =
           '<div class="att-row">' +
           m.attachments
-            .map(
-              (a) =>
+            .map((a) => {
+              if (a.type === "image") {
+                if (a.previewUri) {
+                  return (
+                    '<span class="msg-img-card" data-open-file="' +
+                    escapeHtml(a.filePath) +
+                    '" title="点击查看大图：' +
+                    escapeHtml(a.label) +
+                    '">' +
+                    '<img class="msg-img-thumb" src="' +
+                    escapeHtml(a.previewUri) +
+                    '" alt="' +
+                    escapeHtml(a.label) +
+                    '" />' +
+                    "</span>"
+                  );
+                }
+                return (
+                  '<span class="file-chip"><span class="file-chip-label" data-open-file="' +
+                  escapeHtml(a.filePath) +
+                  '">🖼 ' +
+                  escapeHtml(a.label) +
+                  "</span></span>"
+                );
+              }
+              return (
                 '<span class="file-chip"><span class="file-chip-label" data-open-file="' +
                 escapeHtml(a.filePath) +
                 '" data-open-line="' +
@@ -2612,7 +2829,8 @@ import { Marked, Renderer } from "marked";
                 '">' +
                 escapeHtml(a.label) +
                 "</span></span>"
-            )
+              );
+            })
             .join("") +
           "</div>";
       }
