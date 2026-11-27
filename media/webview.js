@@ -141,11 +141,26 @@ import { Marked, Renderer } from "marked";
     const lang = (token.lang || "text").trim();
     const code = token.text ?? "";
     const encoded = encodeURIComponent(code);
+    const isHtmlCode =
+      /^html?$/i.test(lang) ||
+      (lang === "text" && /^\s*(?:<!doctype\s+html|<html\b)/i.test(code));
+    const previewBtn = isHtmlCode
+      ? '<button type="button" class="copy-btn html-code-preview-btn" data-preview-html-code="' +
+        encoded +
+        '" title="在本地浏览器中直接打开此 HTML 页面">🌐 浏览器打开</button>'
+      : "";
     return (
       '<div class="code-block">' +
-      '<div class="code-head"><span>' + escapeHtml(lang) + "</span>" +
-      '<button class="copy-btn" data-copy="' + encoded + '">Copy</button></div>' +
-      "<pre><code>" + escapeHtml(code) + "</code></pre></div>"
+      '<div class="code-head"><span>' +
+      escapeHtml(lang) +
+      '</span><div class="code-head-actions">' +
+      previewBtn +
+      '<button class="copy-btn" data-copy="' +
+      encoded +
+      '">Copy</button></div></div>' +
+      "<pre><code>" +
+      escapeHtml(code) +
+      "</code></pre></div>"
     );
   };
 
@@ -2757,6 +2772,63 @@ import { Marked, Renderer } from "marked";
         });
       });
     });
+
+    root.querySelectorAll("[data-preview-html-file]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        const fp = btn.dataset.previewHtmlFile;
+        if (fp) {
+          vscode.postMessage({ type: "previewHtmlFile", filePath: fp });
+        }
+      });
+    });
+
+    root.querySelectorAll("[data-preview-html-code]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        const html = decodeURIComponent(btn.dataset.previewHtmlCode || "");
+        if (html) {
+          vscode.postMessage({ type: "previewHtmlSnippet", html });
+        }
+      });
+    });
+  }
+
+  /** 提取单条助手消息中生成或引用的本地 .html 预览文件（按文件名去重，优先保留完整路径） */
+  function collectMessageHtmlFiles(m) {
+    const byBase = new Map();
+    const addCandidate = (raw) => {
+      if (!raw) return;
+      const cleaned = String(raw).trim().replace(/^["'`(<]+|[>"'`)]+$/g, "");
+      if (!cleaned || /^(https?:|mailto:|data:)/i.test(cleaned)) return;
+      const noLine = cleaned.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/i, "");
+      if (!/\.html?$/i.test(noLine)) return;
+      const base = noLine.split("/").pop() || noLine;
+      const prev = byBase.get(base);
+      if (!prev || noLine.length > prev.length) {
+        byBase.set(base, noLine);
+      }
+    };
+
+    if (Array.isArray(m.tools)) {
+      m.tools.forEach((t) => {
+        if (t && t.filePath && /\.html?$/i.test(t.filePath)) {
+          addCandidate(t.filePath);
+        }
+      });
+    }
+
+    const text = m.text || "";
+    const codeSpanRe = /`([^`\r\n]+\.html?)`/gi;
+    let match;
+    while ((match = codeSpanRe.exec(text)) !== null) {
+      addCandidate(match[1]);
+    }
+
+    return Array.from(byBase.entries()).map(([name, filePath]) => ({
+      name,
+      filePath,
+    }));
   }
 
   function renderMessageCached(m, isStreamingThis, workspacePath, anyRunning) {
@@ -2911,6 +2983,32 @@ import { Marked, Renderer } from "marked";
           '<span class="retry-warn-text">已连续失败 ' + failCount + " 次，可能是代理或网络波动导致连接异常，建议先刷新连接状况再重试。</span>" +
           '<button class="retry-reconnect-btn" data-refresh-conn="1" title="重新建立本地 DevSpace 与 SSH 隧道">' +
           ICON_REFRESH + "<span>刷新连接状况</span></button>" +
+          "</div>";
+      }
+
+      const htmlFiles = !isFailed ? collectMessageHtmlFiles(m) : [];
+      if (htmlFiles.length > 0) {
+        html +=
+          '<div class="html-preview-strip">' +
+          htmlFiles
+            .map(
+              (hf) =>
+                '<div class="html-preview-item">' +
+                '<span class="html-preview-name" title="' +
+                escapeHtml(hf.filePath) +
+                '">📄 ' +
+                escapeHtml(hf.name) +
+                "</span>" +
+                '<div class="html-preview-btns">' +
+                '<button type="button" class="html-preview-open-btn" data-preview-html-file="' +
+                escapeHtml(hf.filePath) +
+                '" title="通过本机预览通道在默认浏览器中打开">🌐 在浏览器中打开 ↗</button>' +
+                '<button type="button" class="html-preview-code-btn" data-open-file="' +
+                escapeHtml(hf.filePath) +
+                '" title="在编辑器中查看 HTML 源码">查看源码</button>' +
+                "</div></div>"
+            )
+            .join("") +
           "</div>";
       }
 

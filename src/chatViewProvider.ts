@@ -6,6 +6,7 @@ import * as vscode from "vscode";
 import { BridgeManager } from "./bridgeManager";
 import { ClaudeClient, ClaudeRunHandle } from "./claudeClient";
 import { AgentImageInput } from "./engines/types";
+import { HtmlPreviewServer } from "./htmlPreviewServer";
 import {
   ChatTheme,
   EffortLevel,
@@ -76,6 +77,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private lastAutoQuotaAt = 0;
   private static readonly AUTO_QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
   private static readonly IMAGE_CACHE_DIR = path.join(os.homedir(), ".claude-bridge", "images");
+  private readonly htmlPreview = new HtmlPreviewServer();
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -706,6 +708,31 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           typeof msg.endLine === "number" ? msg.endLine : undefined;
         if (filePath) {
           await this.openLocalFile(filePath, startLine, endLine);
+        }
+        break;
+      }
+
+      case "previewHtmlFile": {
+        const rawPath = String(msg.filePath ?? "").trim();
+        if (rawPath) {
+          await this.openHtmlInExternalBrowser(rawPath);
+        }
+        break;
+      }
+
+      case "previewHtmlSnippet": {
+        const htmlCode = String(msg.html ?? "");
+        if (htmlCode.trim()) {
+          try {
+            const { url } = await this.htmlPreview.saveSnippetAndGetUrl(
+              htmlCode,
+              getActiveWorkspacePath()
+            );
+            await vscode.env.openExternal(vscode.Uri.parse(url));
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            vscode.window.showWarningMessage(`无法在浏览器中打开 HTML 预览：${detail}`);
+          }
         }
         break;
       }
@@ -1483,6 +1510,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (this.isExistingFile(candidate)) {
         return vscode.Uri.file(candidate);
       }
+      // 兼容被 .gitignore 忽略的 .superpowers/previews/<短文件名>
+      const previewCandidate = path.join(
+        folder.uri.fsPath,
+        ".superpowers",
+        "previews",
+        path.basename(cleaned)
+      );
+      if (this.isExistingFile(previewCandidate)) {
+        return vscode.Uri.file(previewCandidate);
+      }
     }
 
     const normalizedGlob = cleaned.replace(/^\.?\//, "");
@@ -1840,6 +1877,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     }
     return list;
+  }
+
+  /** 通过本机 127.0.0.1 静态预览服务在系统默认浏览器中打开本地 HTML 文件（完美兼容 WSL） */
+  private async openHtmlInExternalBrowser(rawPath: string): Promise<void> {
+    try {
+      const resolved = await this.resolveLocalFileUri(rawPath);
+      if (!resolved) {
+        vscode.window.showWarningMessage(`未找到本地网页文件：${rawPath}`);
+        return;
+      }
+      const url = await this.htmlPreview.getPreviewUrlForFile(
+        resolved.fsPath,
+        getActiveWorkspacePath()
+      );
+      await vscode.env.openExternal(vscode.Uri.parse(url));
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      vscode.window.showWarningMessage(`无法在浏览器中打开网页：${detail}`);
+    }
   }
 
   /** 解析当前会话（主会话或关联审查会话）所属的 5 步工作流上下文 */

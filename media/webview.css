@@ -1988,11 +1988,18 @@ details.tool-row summary:hover {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   padding: 5px 10px;
   font-size: 11px;
   color: var(--muted);
   background: var(--md-codeblock-head);
   border-bottom: 1px solid var(--border);
+}
+
+.code-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .copy-btn {
@@ -2008,6 +2015,17 @@ details.tool-row summary:hover {
 .copy-btn:hover {
   background: var(--surface-hover);
   color: var(--fg);
+}
+
+.html-code-preview-btn {
+  color: var(--claude-orange);
+  background: var(--claude-orange-soft);
+  font-weight: 500;
+}
+
+.html-code-preview-btn:hover {
+  color: #ffffff;
+  background: var(--claude-orange);
 }
 
 .code-block pre {
@@ -2815,4 +2833,71 @@ textarea#promptInput::placeholder {
   max-width: 180px;
   max-height: 120px;
   object-fit: cover;
+}
+
+/* ===== 消息末尾本地 HTML 预览浮条（仅当消息含 .html 文件时显示） ===== */
+.html-preview-strip {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.html-preview-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--claude-orange-border);
+  background: var(--surface);
+  font-size: 11.5px;
+}
+
+.html-preview-name {
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.html-preview-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.html-preview-open-btn {
+  border: 1px solid var(--claude-orange-border);
+  border-radius: 6px;
+  background: var(--claude-orange);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+
+.html-preview-open-btn:hover {
+  background: var(--claude-orange-hover);
+}
+
+.html-preview-code-btn {
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+
+.html-preview-code-btn:hover {
+  background: var(--surface-hover);
+  color: var(--fg);
 }

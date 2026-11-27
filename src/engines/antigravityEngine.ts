@@ -417,12 +417,12 @@ export class AntigravityEngine implements IAgentEngine {
       agyArgs.push("--conversation", shellQuote(claudeSessionId));
     }
 
-    // 首轮对话在正文前附加轻量工作区路由提示，确保远程 agy 优先使用 devspace MCP
+    // 首轮对话在正文前附加轻量工作区路由提示与本地 HTML 预览约定
     let effectivePrompt = prompt;
     if (!claudeSessionId) {
       const workspacePath = getActiveWorkspacePath();
       if (workspacePath) {
-        const hint = `[Active local VS Code workspace: ${workspacePath}. Always use the \`devspace\` MCP server tools to open, read, search, edit, and run commands in this local project. Never operate on the remote VPS filesystem.]`;
+        const hint = `[Active local VS Code workspace: ${workspacePath}. Always use the \`devspace\` MCP server tools to open, read, search, edit, and run commands in this local project. Never operate on the remote VPS filesystem, and never send external artifact URLs or remote localhost links — if an HTML UI mockup or visual diagram is needed, write a self-contained .html file into ${workspacePath}/.superpowers/previews/<name>.html.]`;
         effectivePrompt = `${hint}\n\n${prompt}`;
       }
     }

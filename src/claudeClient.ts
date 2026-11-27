@@ -425,11 +425,14 @@ export class ClaudeClient {
       claudeArgs.push("--resume", shellQuote(claudeSessionId));
     }
 
-    // 仅在首轮注入当前 VS Code 工作区路由提示，方便远程 Claude 直接定位 DevSpace 目录
+    // 仅在首轮注入当前 VS Code 工作区路由提示与本地 HTML 预览约定，禁止发打不开的 claude.ai/artifact 链接
     if (!claudeSessionId) {
       const workspacePath = getActiveWorkspacePath();
       if (workspacePath) {
-        const hint = `Current active local workspace in VS Code: ${workspacePath}. Use devspace MCP tools to open and operate on files in this local project.`;
+        const hint = [
+          `Current active local workspace in VS Code: ${workspacePath}. Use devspace MCP tools to open and operate on files in this local project.`,
+          `IMPORTANT: The user's local browser is NOT logged into claude.ai and cannot access remote VPS ports. Never generate claude.ai/artifact/... links or start remote localhost preview servers. Whenever you want to show an interactive HTML page, UI mockup, comparison page, or visual diagram, write a self-contained .html file into ${workspacePath}/.superpowers/previews/<name>.html via devspace so the user can open it in one click in their local browser.`,
+        ].join(" ");
         claudeArgs.push("--append-system-prompt", shellQuote(hint));
       }
     }
