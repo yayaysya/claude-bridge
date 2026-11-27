@@ -189,6 +189,24 @@ import { Marked, Renderer } from "marked";
     renderer: mdRenderer,
   });
 
+  // 仅允许双波浪号 ~~删除线~~，避免中文数值区间（如 31~44ms、2~3 遍）被 GFM 单波浪号误判为删除线
+  markedInstance.use({
+    tokenizer: {
+      del(src) {
+        const cap = /^~~(?=\S)([\s\S]*?\S)~~(?!~)/.exec(src);
+        if (cap) {
+          return {
+            type: "del",
+            raw: cap[0],
+            text: cap[1],
+            tokens: this.lexer.inlineTokens(cap[1]),
+          };
+        }
+        return undefined;
+      },
+    },
+  });
+
   const sessionTrigger = document.getElementById("sessionTrigger");
   const sessionPinBadge = document.getElementById("sessionPinBadge");
   const sessionTitleText = document.getElementById("sessionTitleText");
