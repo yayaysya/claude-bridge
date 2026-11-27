@@ -1270,6 +1270,7 @@ body {
 }
 
 .older-sentinel {
+  flex-shrink: 0;
   text-align: center;
   padding: 6px 0 10px;
   font-size: 11px;
@@ -1295,10 +1296,12 @@ body {
 }
 
 .handoff-empty-wrap {
+  flex-shrink: 0;
   padding: 10px 2px 4px;
 }
 
 .handoff-card {
+  flex-shrink: 0;
   border: 1px solid var(--claude-orange-border);
   border-radius: 10px;
   background: var(--surface);
