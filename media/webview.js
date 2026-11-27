@@ -1719,16 +1719,25 @@ import { Marked, Renderer } from "marked";
       .join('<span class="wf-step-arrow">➔</span>');
 
     let stageTitle = "";
-    let lockTag = wf.enforcedReadOnly
-      ? '<span class="wf-lock-tag readonly">🔒 只读保护</span>'
-      : '<span class="wf-lock-tag editable">✏️ 允许写入</span>';
+    const isReviewOrDiscuss =
+      wf.step === 1 ||
+      wf.step === 3 ||
+      wf.step === 5 ||
+      (wf.step === 4 &&
+        (wf.step4Phase === "plan_blocks" || wf.step4Phase === "confirm_io"));
+    let lockTag =
+      wf.step === 3 || wf.step === 5
+        ? '<span class="wf-lock-tag readonly">🕵️ 独立审查</span>'
+        : isReviewOrDiscuss
+          ? '<span class="wf-lock-tag readonly">💬 讨论查码</span>'
+          : '<span class="wf-lock-tag editable">✏️ 编写阶段</span>';
     let hintText = "";
     const actions = [];
 
     if (wf.step === 1) {
       stageTitle = "第 1/5 步 · 需求澄清与方案设计";
       hintText =
-        "在下方描述需求并回答 AI 追问（当前物理锁死只读防抢跑）；方案满意后点右侧定稿保存 spec.md：";
+        "在下方描述需求并回答 AI 追问（可全工程搜索查代码，提示词约束不改文件）；方案满意后点右侧定稿保存 spec.md：";
       actions.push({
         act: "confirmSpec",
         label: "✓ 定稿保存 spec.md，去写头文件 →",
@@ -2356,17 +2365,11 @@ import { Marked, Renderer } from "marked";
     statusBtn.title =
       (pName ? pName + " · " : "") + (state.bridge.detail || "") + "（点击切换服务器或重连）";
 
-    // 底部权限/模型胶囊（若 5 步流当前步骤强制只读，直观显示临时只读锁提示）
+    // 底部权限/模型胶囊（始终保持用户自选权限，不强行覆盖，确保全工程搜索畅通且命中缓存）
     const activePerm = PERM_OPTIONS.find((p) => p.value === state.permissionMode) || PERM_OPTIONS[0];
-    if (state.workflow && state.workflow.active && state.workflow.enforcedReadOnly) {
-      permBtn.className = "pill-btn mode-plan";
-      permBtnLabel.textContent = "🔒 Plan (本步只读)";
-      permBtn.title = "当前工作流步骤自动锁定只读以防抢跑，进入写接口/写代码步骤后自动恢复原权限";
-    } else {
-      permBtn.className = "pill-btn " + activePerm.cls;
-      permBtnLabel.textContent = activePerm.short;
-      permBtn.title = "切换权限模式";
-    }
+    permBtn.className = "pill-btn " + activePerm.cls;
+    permBtnLabel.textContent = activePerm.short;
+    permBtn.title = "切换权限模式";
 
     const activeModelList =
       Array.isArray(state.modelOptions) && state.modelOptions.length > 0
@@ -2382,7 +2385,7 @@ import { Marked, Renderer } from "marked";
       if (state.workflow && state.workflow.active) {
         const wf = state.workflow;
         if (wf.step === 1) {
-          promptInput.placeholder = "第1步(只读)：输入需求细节或回答 AI 追问；满意后点上方「定稿保存 spec.md」...";
+          promptInput.placeholder = "第1步(方案讨论)：输入需求细节或回答 AI 追问；满意后点上方「定稿保存 spec.md」...";
         } else if (wf.step === 2) {
           promptInput.placeholder = "第2步(仅改头文件)：打字调整接口或结构体；满意后点上方「提交给独立 AI 挑刺」...";
         } else if (wf.step === 3) {
