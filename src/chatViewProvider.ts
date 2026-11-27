@@ -1414,6 +1414,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return;
       }
 
+      // 图片/PDF 等二进制文件走 VS Code 原生查看器，避免 openTextDocument 对非文本报错
+      if (
+        !startLine &&
+        /\.(png|jpe?g|webp|gif|bmp|ico|pdf)$/i.test(targetUri.fsPath)
+      ) {
+        await vscode.commands.executeCommand("vscode.open", targetUri, {
+          preview: true,
+        });
+        return;
+      }
+
       const doc = await vscode.workspace.openTextDocument(targetUri);
       const editor = await vscode.window.showTextDocument(doc, {
         preview: false,
