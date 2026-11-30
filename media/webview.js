@@ -1,4 +1,4 @@
-import { Marked, Renderer } from "marked";
+import { Marked, Renderer, Tokenizer } from "marked";
 
 (function () {
   const vscode = acquireVsCodeApi();
@@ -204,7 +204,10 @@ import { Marked, Renderer } from "marked";
     renderer: mdRenderer,
   });
 
-  // 仅允许双波浪号 ~~删除线~~，避免中文数值区间（如 31~44ms、2~3 遍）被 GFM 单波浪号误判为删除线
+  const CJK_CONTEXT_RE = /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f“”‘’—…]/;
+
+  // 1. 仅允许双波浪号 ~~删除线~~，避免中文数值区间（如 31~44ms、2~3 遍）被单波浪号误判为删除线；
+  // 2. 修复 CommonMark 在中文里“标点紧贴汉字无空格”（如 **结论：...。**做法、把**"停止"**改成）导致 **加粗** 失效或串位的问题。
   markedInstance.use({
     tokenizer: {
       del(src) {
@@ -218,6 +221,60 @@ import { Marked, Renderer } from "marked";
           };
         }
         return undefined;
+      },
+      emStrong(src, maskedSrc, prevChar = "") {
+        if (
+          src.startsWith("**") &&
+          !src.startsWith("***") &&
+          prevChar !== "*" &&
+          prevChar !== "\\"
+        ) {
+          const afterOpen = src[2] || "";
+          if (afterOpen && !/\s/.test(afterOpen)) {
+            const searchRegion = maskedSrc.slice(-1 * src.length);
+            let closePos = -1;
+            for (let i = 2; i < searchRegion.length - 1; i++) {
+              if (searchRegion[i] === "\n") break;
+              if (
+                searchRegion[i] === "*" &&
+                searchRegion[i + 1] === "*" &&
+                searchRegion[i - 1] !== "\\" &&
+                searchRegion[i - 1] !== "*" &&
+                searchRegion[i + 2] !== "*"
+              ) {
+                if (/\s/.test(searchRegion[i - 1])) {
+                  // 遇到空白后新起的 **，说明前一个 ** 未闭合，放弃匹配防吞段
+                  if (searchRegion[i + 2] && !/\s/.test(searchRegion[i + 2])) {
+                    break;
+                  }
+                  continue;
+                }
+                closePos = i;
+                break;
+              }
+            }
+            if (closePos >= 2) {
+              const raw = src.slice(0, closePos + 2);
+              const inner = raw.slice(2, -2);
+              const beforeClose = raw[raw.length - 3] || "";
+              const afterClose = src[closePos + 2] || "";
+              const hasCjkContext =
+                CJK_CONTEXT_RE.test(prevChar) ||
+                CJK_CONTEXT_RE.test(afterOpen) ||
+                CJK_CONTEXT_RE.test(beforeClose) ||
+                CJK_CONTEXT_RE.test(afterClose);
+              if (hasCjkContext) {
+                return {
+                  type: "strong",
+                  raw,
+                  text: inner,
+                  tokens: this.lexer.inlineTokens(inner),
+                };
+              }
+            }
+          }
+        }
+        return Tokenizer.prototype.emStrong.call(this, src, maskedSrc, prevChar);
       },
     },
   });

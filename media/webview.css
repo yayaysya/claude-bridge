@@ -1862,18 +1862,44 @@ details.tool-row summary:hover {
   margin-bottom: 0;
 }
 
-.md h1,
-.md h2,
-.md h3 {
-  margin: 12px 0 6px;
-  font-weight: 600;
-  line-height: 1.35;
+.md strong,
+.md b {
+  font-weight: 700;
   color: var(--md-heading);
 }
 
-.md h1 { font-size: 15px; }
-.md h2 { font-size: 14px; }
+.md em,
+.md i {
+  font-style: italic;
+}
+
+.md del {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.md h1,
+.md h2,
+.md h3,
+.md h4,
+.md h5,
+.md h6 {
+  margin: 12px 0 6px;
+  font-weight: 600;
+  line-height: 1.36;
+  color: var(--md-heading);
+}
+
+.md h1 { font-size: 15.5px; }
+.md h2 { font-size: 14.2px; }
 .md h3 { font-size: 13.5px; }
+.md h4 { font-size: 13px; margin: 10px 0 5px; }
+.md h5,
+.md h6 {
+  font-size: 12.5px;
+  margin: 8px 0 4px;
+  color: var(--muted);
+}
 
 .md ul,
 .md ol {
@@ -1882,16 +1908,47 @@ details.tool-row summary:hover {
 }
 
 .md li {
-  margin: 2px 0;
+  margin: 2.5px 0;
+}
+
+.md li > ul,
+.md li > ol {
+  margin: 3px 0 4px;
+}
+
+.md li:has(> input[type="checkbox"]) {
+  list-style: none;
+  margin-left: -16px;
+}
+
+.md li > input[type="checkbox"] {
+  margin: 0 6px 0 0;
+  vertical-align: -1px;
+  accent-color: var(--claude-orange);
 }
 
 .md blockquote {
   margin: 8px 0;
-  padding: 5px 11px;
+  padding: 6px 11px;
   border-left: 3px solid var(--md-quote-border);
   border-radius: 0 6px 6px 0;
   background: var(--md-quote-bg);
   color: var(--md-quote-fg);
+}
+
+.md blockquote > :first-child {
+  margin-top: 0;
+}
+
+.md blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+.md img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+  margin: 4px 0;
 }
 
 .md hr {
