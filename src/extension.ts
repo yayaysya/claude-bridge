@@ -13,6 +13,7 @@ import { SettingsPanel } from "./settingsPanel";
 import { SetupWizardManager } from "./setupWizard";
 import { ProfileStore } from "./profileStore";
 import { SkillManager } from "./skillManager";
+import { LocalMcpManager } from "./localMcpManager";
 
 let bridgeManager: BridgeManager | undefined;
 let terminalManager: TerminalManager | undefined;
@@ -22,7 +23,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const outputChannel = vscode.window.createOutputChannel("DuDuNiao · 渡渡鸟");
   const logger = new BridgeLogger(outputChannel);
   const profileStore = new ProfileStore();
-  bridgeManager = new BridgeManager(logger);
+  const localMcpManager = new LocalMcpManager(logger);
+  bridgeManager = new BridgeManager(logger, localMcpManager);
   terminalManager = new TerminalManager(logger);
   const claudeClient = new ClaudeClient(logger);
   const sessionStore = new SessionStore(context.globalState);
@@ -45,6 +47,7 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     logger,
     profileStore,
+    localMcpManager,
     bridgeManager,
     wizardManager,
     vscode.window.registerWebviewViewProvider(
@@ -105,6 +108,9 @@ export function activate(context: vscode.ExtensionContext): void {
         if (cfg.syncLocalSkills) {
           void skillManager.syncToRemote(cfg, { force: false });
         }
+        if (localMcpManager.hasEnabledServers()) {
+          void localMcpManager.syncToRemote(cfg);
+        }
       }
       prevBridgeStatus = st.status;
     })
@@ -122,6 +128,7 @@ export function activate(context: vscode.ExtensionContext): void {
       wizard: wizardManager,
       profiles: profileStore,
       skills: skillManager,
+      localMcps: localMcpManager,
       sessions: sessionStore,
       logger,
       focusSection,

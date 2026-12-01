@@ -31,6 +31,10 @@ import {
   profileToBridgeConfig,
 } from "./profileStore";
 import { HabitSuggestion, SkillManager } from "./skillManager";
+import {
+  LocalMcpManager,
+  parseLocalMcpImportText,
+} from "./localMcpManager";
 import { SessionStore } from "./sessionStore";
 
 export type SettingsTabId = "server" | "knowledge" | "preferences" | "wizard";
@@ -57,6 +61,7 @@ export class SettingsPanel {
     wizard: SetupWizardManager;
     profiles: ProfileStore;
     skills: SkillManager;
+    localMcps: LocalMcpManager;
     sessions: SessionStore;
     logger: BridgeLogger;
     focusSection?: "server" | "memory";
@@ -97,6 +102,7 @@ export class SettingsPanel {
       params.wizard,
       params.profiles,
       params.skills,
+      params.localMcps,
       params.sessions,
       params.logger
     );
@@ -118,6 +124,7 @@ export class SettingsPanel {
     private readonly wizard: SetupWizardManager,
     private readonly profiles: ProfileStore,
     private readonly skills: SkillManager,
+    private readonly localMcps: LocalMcpManager,
     private readonly sessions: SessionStore,
     private readonly logger: BridgeLogger
   ) {
@@ -131,6 +138,7 @@ export class SettingsPanel {
       this.bridge.onDidChangeState(() => this.syncState()),
       this.wizard.onDidChangeDesktopState(() => this.syncState()),
       this.profiles.onDidChangeActiveProfile(() => this.syncState()),
+      this.localMcps.onDidChange(() => this.syncState()),
       vscode.workspace.onDidChangeConfiguration((e) => {
         if (
           e.affectsConfiguration("claudeBridge") ||
@@ -233,6 +241,9 @@ export class SettingsPanel {
         memoryBackupDir: this.memory.getBackupDir(),
         skillsDir: this.skills.getLocalSkillsDir(),
         skills: this.skills.listLocalSkills(),
+        localMcps: this.localMcps.listServers(),
+        localMcpConfigPath: this.localMcps.getConfigFilePath(),
+        localMcpGateway: this.localMcps.getGatewayStatus(cfg),
         memories: this.cachedMemories,
         habits: this.cachedHabits,
         localStatus: this.cachedLocalStatus ?? null,
@@ -924,6 +935,200 @@ export class SettingsPanel {
         });
         break;
       }
+
+      case "importLocalMcp": {
+        const rawText = String(msg.rawText ?? "");
+        const parsed = parseLocalMcpImportText(rawText);
+        if (!parsed.ok) {
+          void this.panel.webview.postMessage({
+            type: "toast",
+            ok: false,
+            message: parsed.error || "解析失败，请检查命令格式。",
+          });
+          return;
+        }
+        try {
+          for (const srv of parsed.servers) {
+            this.localMcps.upsertServer(srv);
+          }
+          const names = parsed.servers.map((s) => s.name).join("、");
+          const cfg = getBridgeConfig();
+          await this.localMcps.ensureGatewayListening(cfg.localPort);
+          let suffix = "（已保存至本机配置）";
+          if (cfg.sshHost && cfg.sshKeyPath) {
+            // 若旧隧道未映射网关端口，自动升级为双端口隧道
+            const gwStatus = this.localMcps.getGatewayStatus(cfg);
+            const gwUp = await this.bridge.probeRemoteGatewayHealth(
+              cfg,
+              gwStatus.remoteGatewayPort,
+              8_000
+            );
+            if (!gwUp) {
+              await this.bridge.connect(true);
+            }
+            const syncRes = await this.localMcps.syncToRemote(cfg);
+            suffix = syncRes.ok ? `，${syncRes.message}` : `（本地已保存，但${syncRes.message}）`;
+          }
+          this.syncState();
+          void this.panel.webview.postMessage({
+            type: "localMcpImported",
+            ok: true,
+            message: `已导入本地 MCP：${names}${suffix}`,
+          });
+        } catch (err) {
+          void this.panel.webview.postMessage({
+            type: "toast",
+            ok: false,
+            message: `保存失败：${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+        break;
+      }
+
+      case "saveLocalMcp": {
+        const raw = (msg.server ?? {}) as Record<string, unknown>;
+        try {
+          const envObj: Record<string, string> = {};
+          if (raw.env && typeof raw.env === "object") {
+            for (const [k, v] of Object.entries(raw.env as Record<string, unknown>)) {
+              if (k.trim()) {
+                envObj[k.trim()] = String(v ?? "");
+              }
+            }
+          }
+          const saved = this.localMcps.upsertServer({
+            name: String(raw.name ?? ""),
+            enabled: raw.enabled !== false,
+            command: String(raw.command ?? ""),
+            args: Array.isArray(raw.args) ? raw.args.map((a) => String(a)) : [],
+            env: envObj,
+            cwd: typeof raw.cwd === "string" ? raw.cwd : undefined,
+          });
+          const cfg = getBridgeConfig();
+          await this.localMcps.ensureGatewayListening(cfg.localPort);
+          let tip = `已保存本地 MCP：${saved.name}`;
+          if (cfg.sshHost && cfg.sshKeyPath) {
+            const syncRes = await this.localMcps.syncToRemote(cfg);
+            tip = syncRes.ok ? `${tip}，${syncRes.message}` : `${tip}（${syncRes.message}）`;
+          }
+          this.syncState();
+          void this.panel.webview.postMessage({
+            type: "toast",
+            ok: true,
+            message: tip,
+          });
+        } catch (err) {
+          void this.panel.webview.postMessage({
+            type: "toast",
+            ok: false,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+        break;
+      }
+
+      case "toggleLocalMcp": {
+        const name = String(msg.name ?? "");
+        const enabled = Boolean(msg.enabled);
+        const updated = this.localMcps.setServerEnabled(name, enabled);
+        if (!updated) {
+          return;
+        }
+        const cfg = getBridgeConfig();
+        if (enabled) {
+          await this.localMcps.ensureGatewayListening(cfg.localPort);
+          const gwStatus = this.localMcps.getGatewayStatus(cfg);
+          const gwUp = await this.bridge.probeRemoteGatewayHealth(
+            cfg,
+            gwStatus.remoteGatewayPort,
+            8_000
+          );
+          if (!gwUp && cfg.sshHost && cfg.sshKeyPath) {
+            await this.bridge.connect(true);
+          }
+        }
+        const syncRes = await this.localMcps.syncToRemote(cfg);
+        this.syncState();
+        void this.panel.webview.postMessage({
+          type: "toast",
+          ok: syncRes.ok,
+          message: syncRes.message,
+        });
+        break;
+      }
+
+      case "deleteLocalMcp": {
+        const name = String(msg.name ?? "");
+        const ok = this.localMcps.deleteServer(name);
+        if (!ok) {
+          return;
+        }
+        const cfg = getBridgeConfig();
+        let finalMsg = `已删除本地 MCP：${name}`;
+        if (cfg.sshHost && cfg.sshKeyPath) {
+          const syncRes = await this.localMcps.syncToRemote(cfg, [name]);
+          if (syncRes.ok) {
+            finalMsg += "，并已从远程摘除。";
+          }
+        }
+        this.syncState();
+        void this.panel.webview.postMessage({
+          type: "toast",
+          ok: true,
+          message: finalMsg,
+        });
+        break;
+      }
+
+      case "testLocalMcp": {
+        const name = String(msg.name ?? "");
+        void this.panel.webview.postMessage({
+          type: "localMcpTestBusy",
+          name,
+          busy: true,
+        });
+        const res = await this.localMcps.testServerLocally(name);
+        void this.panel.webview.postMessage({
+          type: "localMcpTestResult",
+          result: res,
+        });
+        break;
+      }
+
+      case "syncLocalMcpsNow": {
+        void this.panel.webview.postMessage({ type: "localMcpSyncBusy", busy: true });
+        const cfg = getBridgeConfig();
+        try {
+          await this.localMcps.ensureGatewayListening(cfg.localPort);
+          if (this.localMcps.hasEnabledServers() && cfg.sshHost && cfg.sshKeyPath) {
+            const gwStatus = this.localMcps.getGatewayStatus(cfg);
+            const gwUp = await this.bridge.probeRemoteGatewayHealth(
+              cfg,
+              gwStatus.remoteGatewayPort,
+              8_000
+            );
+            if (!gwUp) {
+              await this.bridge.connect(true);
+            }
+          }
+          const res = await this.localMcps.syncToRemote(cfg);
+          this.syncState();
+          void this.panel.webview.postMessage({
+            type: "toast",
+            ok: res.ok,
+            message: res.message,
+          });
+        } catch (err) {
+          void this.panel.webview.postMessage({
+            type: "toast",
+            ok: false,
+            message: `同步失败：${err instanceof Error ? err.message : String(err)}`,
+          });
+        } finally {
+          void this.panel.webview.postMessage({ type: "localMcpSyncBusy", busy: false });
+        }
+        break;
+      }
     }
   }
 
@@ -1137,7 +1342,7 @@ export class SettingsPanel {
 
     <nav class="tab-bar">
       <button type="button" class="tab-btn active" data-tab="server">服务器与连接</button>
-      <button type="button" class="tab-btn" data-tab="knowledge">规则、记忆与 Skill</button>
+      <button type="button" class="tab-btn" data-tab="knowledge">规则、Skill 与 MCP</button>
       <button type="button" class="tab-btn" data-tab="preferences">外观与对话习惯</button>
       <button type="button" class="tab-btn" data-tab="wizard">新机配置向导</button>
     </nav>
@@ -1327,6 +1532,58 @@ export class SettingsPanel {
           </div>
           <div class="inline-actions">
             <button id="createSkillBtn" class="btn primary small" type="button">创建并打开编辑</button>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <section class="card" id="section-local-mcp">
+      <div class="card-head">
+        <div>
+          <h2>本地 MCP 桥接（内网 / 本机工具直连远程 AI）</h2>
+          <p class="card-desc">让远程 Claude / Antigravity 安全调用你电脑上的本地 stdio MCP（如公司内网需求系统、串口或本地浏览器）。账号密码仅存本机 <code>~/.claude-bridge/local-mcps.json</code>，绝不上传远程服务器。</p>
+        </div>
+      </div>
+
+      <div class="mcp-gateway-bar">
+        <span id="localMcpGatewayBadge" class="check-pill ok">本地网关检测中...</span>
+        <button id="syncLocalMcpsBtn" class="btn primary small" type="button">同步启用项到当前 VPS</button>
+      </div>
+
+      <div class="field" style="margin-top: 8px;">
+        <label for="localMcpImportInput">快速导入（直接粘贴 <code>claude mcp add ...</code> 命令或 <code>mcpServers</code> JSON）</label>
+        <textarea id="localMcpImportInput" class="mcp-import-textarea" rows="3" placeholder="例如：claude mcp add maixu --scope user -e MAIXU_URL=http://192.168.9.84:9090 -e MAIXU_USERNAME=ai-bot -e MAIXU_PASSWORD=xxx -- /path/to/python /path/to/maixu_mcp.py"></textarea>
+        <div class="inline-actions" style="margin-top: 6px;">
+          <button id="importLocalMcpBtn" class="btn primary small" type="button">解析导入并同步到远程</button>
+        </div>
+      </div>
+
+      <div id="localMcpsList" class="memories-list" style="margin-top: 10px;"></div>
+
+      <details class="sub-expander" id="editLocalMcpBox" style="margin-top: 10px;">
+        <summary>+ 手动添加 / 修改本地 MCP 配置</summary>
+        <div class="sub-expander-body">
+          <div class="grid-2">
+            <div class="field">
+              <label for="mcpFormName">MCP 英文名（路由标识）</label>
+              <input id="mcpFormName" type="text" placeholder="例如 maixu" />
+            </div>
+            <div class="field">
+              <label for="mcpFormCommand">本机启动命令（绝对路径或命令名）</label>
+              <input id="mcpFormCommand" type="text" placeholder="例如 /home/.../.venv/bin/python" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="mcpFormArgs">启动参数（每行一个参数）</label>
+            <textarea id="mcpFormArgs" class="mcp-import-textarea" rows="2" placeholder="/home/.../maixu_mcp.py"></textarea>
+          </div>
+          <div class="field">
+            <label for="mcpFormEnv">本机环境变量（每行 KEY=VALUE，仅留本机不上传远程）</label>
+            <textarea id="mcpFormEnv" class="mcp-import-textarea" rows="3" placeholder="MAIXU_URL=http://192.168.9.84:9090&#10;MAIXU_USERNAME=ai-bot&#10;MAIXU_PASSWORD=你的密码"></textarea>
+          </div>
+          <div class="inline-actions">
+            <button id="saveLocalMcpBtn" class="btn primary small" type="button">保存并同步到远程</button>
+            <button id="clearLocalMcpFormBtn" class="btn secondary small" type="button">清空表单</button>
           </div>
         </div>
       </details>

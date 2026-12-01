@@ -393,11 +393,11 @@ export class AntigravityEngine implements IAgentEngine {
       });
       agyArgs.push("--settings", shellQuote(strictSettings));
     } else {
-      // bypassPermissions / acceptEdits：放行全部本地 devspace MCP 工具，但仍用 deny 锁死远程 VPS 写/执行
+      // bypassPermissions / acceptEdits：放行全部本地与远程注册的 MCP 工具，但仍用 deny 锁死远程 VPS 写/执行
       agyArgs.push("--dangerously-skip-permissions");
       const devspaceOnlySettings = JSON.stringify({
         permissions: {
-          allow: ["mcp(devspace/*)", ...extraReadAllow],
+          allow: ["mcp(*)", ...extraReadAllow],
           deny: ["write_file(*)", "command(*)"],
         },
       });

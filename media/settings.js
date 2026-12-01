@@ -12,6 +12,8 @@
   let lastSyncedWizardTargetKey = "";
   let cachedActiveProfile = null;
   let cachedWizardTargetProfile = null;
+  let cachedLocalMcps = [];
+  const localMcpTestResults = Object.create(null);
   const wizardStateByProfile = Object.create(null);
 
   function getWizardStore(pid) {
@@ -295,6 +297,136 @@
     skillsList.querySelectorAll("[data-del-skill]").forEach((btn) => {
       btn.addEventListener("click", () => {
         vscode.postMessage({ type: "deleteSkill", dirName: btn.dataset.delSkill });
+      });
+    });
+  }
+
+  function renderLocalMcps(servers, gateway) {
+    cachedLocalMcps = Array.isArray(servers) ? servers : [];
+    const listEl = $("localMcpsList");
+    const badgeEl = $("localMcpGatewayBadge");
+    if (badgeEl && gateway) {
+      const gwPort = gateway.localGatewayPort || 17676;
+      const remotePort = gateway.remoteGatewayPort || 17676;
+      const runningCount = Array.isArray(gateway.runningWorkers)
+        ? gateway.runningWorkers.length
+        : 0;
+      badgeEl.className = "check-pill " + (gateway.listening ? "ok" : "warn");
+      badgeEl.textContent = gateway.listening
+        ? "✓ 本地网关 :" + gwPort + " 已就绪（远程映射 :" + remotePort + (runningCount > 0 ? " · 活跃 " + runningCount + " 个" : "") + "）"
+        : "本地网关待命（导入或重连后自动开启 :" + gwPort + " ➔ 远程 :" + remotePort + "）";
+    }
+    if (!listEl) return;
+    if (cachedLocalMcps.length === 0) {
+      listEl.innerHTML =
+        '<div class="memory-empty">暂未添加本地 MCP。把 <code>claude mcp add ...</code> 命令直接粘贴到上方输入框即可一键导入！</div>';
+      return;
+    }
+
+    listEl.innerHTML = cachedLocalMcps
+      .map((srv) => {
+        const envKeys = Object.keys(srv.env || {});
+        const envText =
+          envKeys.length > 0
+            ? envKeys
+                .map((k) => {
+                  const isSecret = /pass|secret|token|key/i.test(k);
+                  return k + "=" + (isSecret ? "••••••" : srv.env[k]);
+                })
+                .join("  ·  ")
+            : "无额外环境变量";
+        const cmdPreview = [srv.command, ...(srv.args || [])].join(" ");
+        const testRes = localMcpTestResults[srv.name];
+        const testHtml = testRes
+          ? '<div class="mcp-test-result ' +
+            (testRes.ok ? "ok" : "err") +
+            '">' +
+            (testRes.ok ? "✅ " : "❌ ") +
+            escapeHtml(testRes.detail || "") +
+            "</div>"
+          : "";
+        return (
+          '<div class="memory-item mcp-item">' +
+          '<div class="memory-info">' +
+          '<div class="memory-title">' +
+          escapeHtml(srv.name) +
+          ' <span class="skill-count-tag">' +
+          (srv.enabled ? "已启用" : "已暂停") +
+          "</span></div>" +
+          '<div class="memory-preview mcp-cmd-line" title="' +
+          escapeHtml(cmdPreview) +
+          '">' +
+          escapeHtml(cmdPreview) +
+          "</div>" +
+          '<div class="memory-meta">' +
+          escapeHtml(envText) +
+          "</div>" +
+          testHtml +
+          "</div>" +
+          '<div class="memory-btns">' +
+          '<label class="switch-wrap" title="开关启用状态（关掉时自动从远程摘除，零额度占用）">' +
+          '<input type="checkbox" data-toggle-mcp="' +
+          escapeHtml(srv.name) +
+          '"' +
+          (srv.enabled ? " checked" : "") +
+          ' /><span class="slider"></span></label>' +
+          '<button type="button" class="btn secondary small" data-test-mcp="' +
+          escapeHtml(srv.name) +
+          '">本地测试</button>' +
+          '<button type="button" class="btn secondary small" data-edit-mcp="' +
+          escapeHtml(srv.name) +
+          '">编辑</button>' +
+          '<button type="button" class="btn secondary small" data-del-mcp="' +
+          escapeHtml(srv.name) +
+          '">删除</button>' +
+          "</div></div>"
+        );
+      })
+      .join("");
+
+    listEl.querySelectorAll("[data-toggle-mcp]").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        vscode.postMessage({
+          type: "toggleLocalMcp",
+          name: chk.dataset.toggleMcp,
+          enabled: chk.checked,
+        });
+      });
+    });
+
+    listEl.querySelectorAll("[data-test-mcp]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        vscode.postMessage({
+          type: "testLocalMcp",
+          name: btn.dataset.testMcp,
+        });
+      });
+    });
+
+    listEl.querySelectorAll("[data-edit-mcp]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = cachedLocalMcps.find((s) => s.name === btn.dataset.editMcp);
+        if (!target) return;
+        $("mcpFormName").value = target.name || "";
+        $("mcpFormCommand").value = target.command || "";
+        $("mcpFormArgs").value = (target.args || []).join("\n");
+        $("mcpFormEnv").value = Object.entries(target.env || {})
+          .map(([k, v]) => k + "=" + v)
+          .join("\n");
+        const box = $("editLocalMcpBox");
+        if (box) {
+          box.open = true;
+          box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      });
+    });
+
+    listEl.querySelectorAll("[data-del-mcp]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        vscode.postMessage({
+          type: "deleteLocalMcp",
+          name: btn.dataset.delMcp,
+        });
       });
     });
   }
@@ -601,6 +733,68 @@
       $("newSkillDesc").value = "";
     });
   }
+
+  const importLocalMcpBtn = $("importLocalMcpBtn");
+  if (importLocalMcpBtn) {
+    importLocalMcpBtn.addEventListener("click", () => {
+      const rawText = ($("localMcpImportInput")?.value || "").trim();
+      if (!rawText) {
+        showToast(false, "请先粘贴 claude mcp add 命令或 mcpServers JSON。");
+        return;
+      }
+      importLocalMcpBtn.disabled = true;
+      importLocalMcpBtn.textContent = "正在导入并同步...";
+      vscode.postMessage({ type: "importLocalMcp", rawText });
+    });
+  }
+
+  const syncLocalMcpsBtn = $("syncLocalMcpsBtn");
+  if (syncLocalMcpsBtn) {
+    syncLocalMcpsBtn.addEventListener("click", () => {
+      vscode.postMessage({ type: "syncLocalMcpsNow" });
+    });
+  }
+
+  const saveLocalMcpBtn = $("saveLocalMcpBtn");
+  if (saveLocalMcpBtn) {
+    saveLocalMcpBtn.addEventListener("click", () => {
+      const name = ($("mcpFormName")?.value || "").trim();
+      const command = ($("mcpFormCommand")?.value || "").trim();
+      const args = ($("mcpFormArgs")?.value || "")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const env = {};
+      ($("mcpFormEnv")?.value || "")
+        .split(/\r?\n/)
+        .forEach((line) => {
+          const trimmed = line.trim();
+          const eq = trimmed.indexOf("=");
+          if (eq > 0) {
+            env[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1);
+          }
+        });
+      if (!name || !command) {
+        showToast(false, "请填写 MCP 名称和本机启动命令。");
+        return;
+      }
+      vscode.postMessage({
+        type: "saveLocalMcp",
+        server: { name, enabled: true, command, args, env },
+      });
+    });
+  }
+
+  const clearLocalMcpFormBtn = $("clearLocalMcpFormBtn");
+  if (clearLocalMcpFormBtn) {
+    clearLocalMcpFormBtn.addEventListener("click", () => {
+      if ($("mcpFormName")) $("mcpFormName").value = "";
+      if ($("mcpFormCommand")) $("mcpFormCommand").value = "";
+      if ($("mcpFormArgs")) $("mcpFormArgs").value = "";
+      if ($("mcpFormEnv")) $("mcpFormEnv").value = "";
+    });
+  }
+
   if (extractHabitsBtn) {
     extractHabitsBtn.addEventListener("click", () => {
       vscode.postMessage({ type: "extractHabits" });
@@ -917,6 +1111,7 @@
         : ["~/.claude/CLAUDE.md"];
       renderRulePaths();
       renderSkills(p.skills || []);
+      renderLocalMcps(p.localMcps || [], p.localMcpGateway || null);
       renderHabits(p.habits || []);
       renderMemories(p.memories || []);
       renderLocalChecklist(p.localStatus);
@@ -1070,7 +1265,46 @@
       return;
     }
 
+    if (msg.type === "localMcpImported") {
+      if (importLocalMcpBtn) {
+        importLocalMcpBtn.disabled = false;
+        importLocalMcpBtn.textContent = "解析导入并同步到远程";
+      }
+      if (msg.ok && $("localMcpImportInput")) {
+        $("localMcpImportInput").value = "";
+      }
+      showToast(Boolean(msg.ok), msg.message || "");
+      return;
+    }
+
+    if (msg.type === "localMcpSyncBusy" && syncLocalMcpsBtn) {
+      syncLocalMcpsBtn.disabled = Boolean(msg.busy);
+      syncLocalMcpsBtn.textContent = msg.busy ? "正在同步..." : "同步启用项到当前 VPS";
+      return;
+    }
+
+    if (msg.type === "localMcpTestBusy") {
+      const btn = document.querySelector('[data-test-mcp="' + msg.name + '"]');
+      if (btn) {
+        btn.disabled = Boolean(msg.busy);
+        btn.textContent = msg.busy ? "测试中..." : "本地测试";
+      }
+      return;
+    }
+
+    if (msg.type === "localMcpTestResult" && msg.result) {
+      const r = msg.result;
+      localMcpTestResults[r.serverName] = r;
+      renderLocalMcps(cachedLocalMcps, null);
+      showToast(Boolean(r.ok), r.serverName + "：" + (r.detail || ""));
+      return;
+    }
+
     if (msg.type === "toast") {
+      if (importLocalMcpBtn && importLocalMcpBtn.disabled) {
+        importLocalMcpBtn.disabled = false;
+        importLocalMcpBtn.textContent = "解析导入并同步到远程";
+      }
       showToast(Boolean(msg.ok), msg.message || "");
     }
   });

@@ -12,6 +12,7 @@ import {
   resolveSshProxy,
 } from "./config";
 import { BridgeLogger } from "./logger";
+import { deriveMcpGatewayPort, LocalMcpManager } from "./localMcpManager";
 
 export type ConnectionStatus =
   | "disconnected"
@@ -66,7 +67,10 @@ export class BridgeManager implements vscode.Disposable {
   private readonly stateEmitter = new vscode.EventEmitter<BridgeState>();
   public readonly onDidChangeState = this.stateEmitter.event;
 
-  constructor(private readonly logger: BridgeLogger) {}
+  constructor(
+    private readonly logger: BridgeLogger,
+    private readonly localMcps?: LocalMcpManager
+  ) {}
 
   public getState(): BridgeState {
     return { ...this.state };
@@ -178,12 +182,22 @@ export class BridgeManager implements vscode.Disposable {
       this.logger.info("Proxy", "未配置代理或已设为直连，SSH 将直接连接远程主机");
     }
 
-    // 3. 启动或复用本地 DevSpace MCP
+    // 3. 启动或复用本地 DevSpace MCP 与本地 MCP 桥接网关
     const devspaceOk = await this.ensureDevspace(cfg);
     if (!devspaceOk) {
       this.fail(`本地 DevSpace 启动失败（端口 ${cfg.localPort}）`);
       this.scheduleReconnectIfNeeded(cfg);
       return false;
+    }
+    if (this.localMcps) {
+      try {
+        await this.localMcps.ensureGatewayListening(cfg.localPort);
+      } catch (err) {
+        this.logger.warn(
+          "LocalMCP",
+          `本地 MCP 网关未能启动（不影响 DevSpace 主链路）: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
     }
 
     // 4. 建立或复用 SSH 反向隧道
@@ -280,23 +294,40 @@ export class BridgeManager implements vscode.Disposable {
     return false;
   }
 
-  /** 确保 EC2 上的反向隧道打通且可访问本地 DevSpace（遇僵尸端口占用自动清理并立即重试） */
+  /** 确保 EC2 上的反向隧道打通且可访问本地 DevSpace 与本地 MCP 网关（遇僵尸端口占用自动清理并立即重试） */
   private async ensureTunnel(
     cfg: BridgeConfig,
     allowZombieCleanup = true
   ): Promise<{ ok: boolean; reason: string }> {
+    const localGatewayPort = deriveMcpGatewayPort(cfg.localPort);
+    const remoteGatewayPort = deriveMcpGatewayPort(cfg.remotePort);
+    const needGatewayTunnel = Boolean(this.localMcps?.hasEnabledServers());
+
     const initialProbe = await this.probeRemoteMcp(cfg, 18_000);
     if (initialProbe.ok) {
+      const gatewayReady =
+        !needGatewayTunnel ||
+        (await this.probeRemoteGatewayHealth(cfg, remoteGatewayPort, 10_000));
+      if (gatewayReady) {
+        this.logger.info(
+          "Tunnel",
+          `检测到远程 127.0.0.1:${cfg.remotePort} 已连通 (HTTP ${initialProbe.httpCode}, ${initialProbe.elapsedMs}ms)，直接复用`
+        );
+        return { ok: true, reason: "" };
+      }
       this.logger.info(
         "Tunnel",
-        `检测到远程 127.0.0.1:${cfg.remotePort} 已连通 (HTTP ${initialProbe.httpCode}, ${initialProbe.elapsedMs}ms)，直接复用`
+        `检测到已启用本地 MCP 但旧隧道尚未映射网关端口 :${remoteGatewayPort}，正在升级为双端口隧道...`
       );
-      return { ok: true, reason: "" };
+      this.stopManagedTunnel();
+      await this.cleanupRemoteStaleTunnel(cfg);
+      await this.delay(600);
+    } else {
+      this.logger.info(
+        "Tunnel",
+        `初始远程探测未连通 (${initialProbe.errorText || `HTTP ${initialProbe.httpCode}`}, ${initialProbe.elapsedMs}ms)，准备拉起新隧道`
+      );
     }
-    this.logger.info(
-      "Tunnel",
-      `初始远程探测未连通 (${initialProbe.errorText || `HTTP ${initialProbe.httpCode}`}, ${initialProbe.elapsedMs}ms)，准备拉起新隧道`
-    );
 
     this.stopManagedTunnel();
     this.lastTunnelStderr = "";
@@ -311,12 +342,18 @@ export class BridgeManager implements vscode.Disposable {
       "ExitOnForwardFailure=yes",
       "-R",
       `127.0.0.1:${cfg.remotePort}:127.0.0.1:${cfg.localPort}`,
-      `${cfg.sshUser}@${cfg.sshHost}`,
     ];
+    if (this.localMcps) {
+      sshArgs.push(
+        "-R",
+        `127.0.0.1:${remoteGatewayPort}:127.0.0.1:${localGatewayPort}`
+      );
+    }
+    sshArgs.push(`${cfg.sshUser}@${cfg.sshHost}`);
 
     this.logger.info(
       "Tunnel",
-      `启动 SSH 反向隧道: ${cfg.sshUser}@${cfg.sshHost} (R 127.0.0.1:${cfg.remotePort} -> 127.0.0.1:${cfg.localPort}${this.activeProxy ? `, via ${this.activeProxy.display}` : ", direct"})`
+      `启动 SSH 反向隧道: ${cfg.sshUser}@${cfg.sshHost} (R :${cfg.remotePort}->:${cfg.localPort}${this.localMcps ? `, R :${remoteGatewayPort}->:${localGatewayPort}` : ""}${this.activeProxy ? `, via ${this.activeProxy.display}` : ", direct"})`
     );
     const child = spawn("ssh", sshArgs, {
       stdio: ["ignore", "pipe", "pipe"],
@@ -612,6 +649,31 @@ export class BridgeManager implements vscode.Disposable {
             : (stderr ?? "").trim() ||
               `远程 127.0.0.1:${cfg.remotePort} 无响应 (HTTP ${code || "000"})`,
         });
+      });
+    });
+  }
+
+  /** 探测远程回环上的本地 MCP 网关端口是否已打通 /health */
+  public probeRemoteGatewayHealth(
+    cfg: BridgeConfig,
+    remoteGatewayPort: number,
+    timeoutMs = 10_000
+  ): Promise<boolean> {
+    return new Promise((resolve) => {
+      const args = [
+        ...buildBaseSshArgs(cfg, {
+          batchMode: true,
+          proxy: this.activeProxy ?? null,
+        }),
+        `${cfg.sshUser}@${cfg.sshHost}`,
+        `curl -sS -m 4 -o /dev/null -w "%{http_code}" http://127.0.0.1:${remoteGatewayPort}/health || true`,
+      ];
+      execFile("ssh", args, { timeout: timeoutMs }, (err, stdout) => {
+        if (err) {
+          resolve(false);
+          return;
+        }
+        resolve((stdout ?? "").trim() === "200");
       });
     });
   }

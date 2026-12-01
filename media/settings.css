@@ -980,3 +980,60 @@ input[type="password"]:focus {
   color: var(--muted);
   margin-top: 2px;
 }
+
+/* ===== 本地 MCP 桥接卡片样式 ===== */
+.mcp-gateway-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mcp-import-textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--input-bg);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  resize: vertical;
+  outline: none;
+}
+
+.mcp-import-textarea:focus {
+  border-color: var(--claude-orange-border);
+}
+
+.mcp-item {
+  align-items: flex-start;
+}
+
+.mcp-cmd-line {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.mcp-test-result {
+  margin-top: 5px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.mcp-test-result.ok {
+  background: rgba(63, 185, 80, 0.12);
+  border: 1px solid rgba(63, 185, 80, 0.35);
+  color: var(--success);
+}
+
+.mcp-test-result.err {
+  background: rgba(241, 76, 76, 0.12);
+  border: 1px solid rgba(241, 76, 76, 0.35);
+  color: var(--danger);
+}
