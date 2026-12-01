@@ -44,6 +44,11 @@ $cfg.server.port = $LocalPort
 $cfg.server.publicBaseUrl = "http://127.0.0.1:$LocalPort"
 $cfg.oauth.refreshTokenTtlSeconds = 31536000
 $cfg.oauth.refreshTokenGraceSeconds = 30
+if ($null -eq $cfg.oauth.allowedRedirectHosts) {
+    $cfg.oauth | Add-Member -NotePropertyName "allowedRedirectHosts" -NotePropertyValue @("chatgpt.com", "claude.ai", "claude.com", "antigravity.google", "localhost", "127.0.0.1")
+} elseif ($cfg.oauth.allowedRedirectHosts -notcontains "antigravity.google") {
+    $cfg.oauth.allowedRedirectHosts = @($cfg.oauth.allowedRedirectHosts) + "antigravity.google"
+}
 if ($null -eq $cfg.subagents) {
     $cfg | Add-Member -NotePropertyName "subagents" -NotePropertyValue @{ enabled = $false; instructions = "on-demand"; providers = @() }
 } else {

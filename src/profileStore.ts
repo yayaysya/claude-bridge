@@ -231,6 +231,64 @@ export class ProfileStore {
     return { ...updated };
   }
 
+  /**
+   * 导入或更新来自加密分享包的服务器档案：
+   * - 若当前仅有 1 个未填写的空白默认档案，则直接覆盖填充；
+   * - 若已存在同 IP + 同用户 + 同端口档案，则原地更新；
+   * - 否则新建档案并激活。
+   */
+  public async upsertImportedProfile(
+    data: Omit<ServerProfile, "id">,
+    makeActive = true
+  ): Promise<{ profile: ServerProfile; action: "created" | "updated" }> {
+    const cleanHost = data.sshHost.trim().toLowerCase();
+    const cleanUser = (data.sshUser.trim() || "ubuntu").toLowerCase();
+    const cleanPort = Number(data.sshPort) || 22;
+    const cleanRemotePort = Number(data.remotePort) || 7676;
+
+    const singleEmpty =
+      this.profiles.length === 1 &&
+      !this.profiles[0].sshHost.trim() &&
+      !this.profiles[0].sshKeyPath.trim()
+        ? this.profiles[0]
+        : undefined;
+
+    const sameTarget =
+      singleEmpty ??
+      this.profiles.find(
+        (p) =>
+          p.sshHost.trim().toLowerCase() === cleanHost &&
+          (p.sshUser.trim() || "ubuntu").toLowerCase() === cleanUser &&
+          (Number(p.sshPort) || 22) === cleanPort &&
+          (Number(p.remotePort) || 7676) === cleanRemotePort
+      );
+
+    if (sameTarget) {
+      const updated = await this.saveProfile(
+        {
+          id: sameTarget.id,
+          ...data,
+        },
+        makeActive
+      );
+      return { profile: updated, action: singleEmpty ? "created" : "updated" };
+    }
+
+    const created = await this.createProfile(data.name, {
+      makeActive: false,
+      engine: data.engine,
+      sshHost: data.sshHost,
+    });
+    const updated = await this.saveProfile(
+      {
+        id: created.id,
+        ...data,
+      },
+      makeActive
+    );
+    return { profile: updated, action: "created" };
+  }
+
   /** 切换当前活跃的 VPS 档案 */
   public async switchProfile(profileId: string): Promise<ServerProfile | undefined> {
     const target = this.profiles.find((p) => p.id === profileId);

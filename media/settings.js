@@ -593,6 +593,34 @@
     vscode.postMessage({ type: "deleteProfile", profileId: activeProfileId });
   });
 
+  if ($("exportProfileBtn")) {
+    $("exportProfileBtn").addEventListener("click", () => {
+      vscode.postMessage({
+        type: "exportProfile",
+        source: "server",
+        config: collectFormConfig(),
+      });
+    });
+  }
+
+  if ($("importProfileBtn")) {
+    $("importProfileBtn").addEventListener("click", () => {
+      vscode.postMessage({ type: "importProfile", source: "server" });
+    });
+  }
+
+  if ($("wizExportProfileBtn")) {
+    $("wizExportProfileBtn").addEventListener("click", () => {
+      vscode.postMessage({ type: "exportProfile", source: "wizard" });
+    });
+  }
+
+  if ($("wizImportProfileBtn")) {
+    $("wizImportProfileBtn").addEventListener("click", () => {
+      vscode.postMessage({ type: "importProfile", source: "wizard" });
+    });
+  }
+
   function renderProfileBars(profiles, activeId, wizTargetId) {
     totalProfiles = (profiles || []).length;
     activeProfileId = activeId || "default";
@@ -1244,6 +1272,23 @@
       testConnBtn.disabled = false;
       testResultBox.className = "test-result " + (msg.ok ? "ok" : "err");
       testResultBox.textContent = msg.summary || "";
+      return;
+    }
+
+    if (msg.type === "importBusy") {
+      const busy = Boolean(msg.busy);
+      if ($("importProfileBtn")) {
+        $("importProfileBtn").disabled = busy;
+        $("importProfileBtn").textContent = busy ? "导入验证中..." : "导入新配置";
+      }
+      if ($("wizImportProfileBtn")) {
+        $("wizImportProfileBtn").disabled = busy;
+        $("wizImportProfileBtn").textContent = busy ? "导入验证中..." : "导入新配置";
+      }
+      if (busy && msg.message && testResultBox) {
+        testResultBox.className = "test-result";
+        testResultBox.textContent = msg.message;
+      }
       return;
     }
 

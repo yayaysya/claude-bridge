@@ -280,6 +280,7 @@ import { Marked, Renderer, Tokenizer } from "marked";
   });
 
   const sessionTrigger = document.getElementById("sessionTrigger");
+  const headerBrandMark = document.getElementById("headerBrandMark");
   const sessionPinBadge = document.getElementById("sessionPinBadge");
   const sessionTitleText = document.getElementById("sessionTitleText");
   const quotaBtn = document.getElementById("quotaBtn");
@@ -375,6 +376,27 @@ import { Marked, Renderer, Tokenizer } from "marked";
     '<svg width="24" height="19" viewBox="0 0 18 14" fill="currentColor" shape-rendering="crispEdges"><path fill-rule="evenodd" clip-rule="evenodd" d="M2 1H16V4H18V7H16V9H15V13H13V9H12V13H10V9H8V13H6V9H5V13H3V9H2V7H0V4H2V1ZM5 4V6H7V4H5ZM11 4V6H13V4H11Z"/></svg>';
   const ICON_STAR_SM =
     '<svg width="16" height="13" viewBox="0 0 18 14" fill="currentColor" shape-rendering="crispEdges"><path fill-rule="evenodd" clip-rule="evenodd" d="M2 1H16V4H18V7H16V9H15V13H13V9H12V13H10V9H8V13H6V9H5V13H3V9H2V7H0V4H2V1ZM5 4V6H7V4H5ZM11 4V6H13V4H11Z"/></svg>';
+  // Gemini 蓝紫渐变四芒星图标（引用页面常驻的 #ddn-gemini-grad 避免重复 ID 失效）
+  const ICON_GEMINI =
+    '<svg width="24" height="24" viewBox="0 0 28 28" fill="none"><path d="M14 2C14 8.627 19.373 14 26 14C19.373 14 14 19.373 14 26C14 19.373 8.627 14 2 14C8.627 14 14 8.627 14 2Z" fill="url(#ddn-gemini-grad)"/></svg>';
+  const ICON_GEMINI_SM =
+    '<svg width="16" height="16" viewBox="0 0 28 28" fill="none"><path d="M14 2C14 8.627 19.373 14 26 14C19.373 14 14 19.373 14 26C14 19.373 8.627 14 2 14C8.627 14 14 8.627 14 2Z" fill="url(#ddn-gemini-grad)"/></svg>';
+
+  /** 根据当前后端引擎与所选模型返回对应的品牌名称与图标（支持 Claude 与 Gemini 动态区分） */
+  function resolveBrand(state) {
+    const engine = state && state.engine === "antigravity" ? "antigravity" : "claude";
+    const model = String((state && state.model) || "").toLowerCase();
+    if (model.includes("claude")) {
+      return { kind: "claude", name: "Claude", icon: ICON_STAR, iconSm: ICON_STAR_SM };
+    }
+    if (model.includes("gemini") || (engine === "antigravity" && !model)) {
+      return { kind: "gemini", name: "Gemini", icon: ICON_GEMINI, iconSm: ICON_GEMINI_SM };
+    }
+    if (engine === "antigravity") {
+      return { kind: "gemini", name: "Antigravity", icon: ICON_GEMINI, iconSm: ICON_GEMINI_SM };
+    }
+    return { kind: "claude", name: "Claude", icon: ICON_STAR, iconSm: ICON_STAR_SM };
+  }
   const ICON_BRANCH =
     '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>';
   const ICON_COPY =
@@ -1163,7 +1185,7 @@ import { Marked, Renderer, Tokenizer } from "marked";
       bodyHtml =
         '<div class="quota-empty">' +
         (state.isRefreshingQuota
-          ? "正在后台静默获取远程 Claude 额度..."
+          ? "正在后台静默获取远程 " + (state.engine === "antigravity" ? "Antigravity" : "Claude") + " 额度..."
           : "点击右上角刷新图标即可在后台静默获取实时 5 小时 / 7 天额度（0 Token，不弹终端）。") +
         "</div>";
     } else {
@@ -1430,7 +1452,7 @@ import { Marked, Renderer, Tokenizer } from "marked";
       }
       const hitsHtml = historySearchHits
         .map((h) => {
-          const roleLabel = h.role === "user" ? "我" : "Claude";
+          const roleLabel = h.role === "user" ? "我" : "AI";
           const roleCls = h.role === "user" ? "user" : "assistant";
           const metaParts = [h.sessionTitle];
           if (showProfileTag && h.profileName) metaParts.push(h.profileName);
@@ -1605,11 +1627,12 @@ import { Marked, Renderer, Tokenizer } from "marked";
     if (!cacheAlertBar) return;
 
     if (state.isHandingOff) {
+      const brand = resolveBrand(state);
       cacheAlertBar.className = "cache-alert-bar info";
       cacheAlertBar.style.display = "flex";
       cacheAlertBar.innerHTML =
         '<div class="cache-alert-text">' +
-        '<div class="cache-alert-title"><span class="streaming-star">' + ICON_STAR_SM + "</span><span>Claude 正在压缩记忆并创建新对话...</span></div>" +
+        '<div class="cache-alert-title"><span class="streaming-star ' + brand.kind + '">' + brand.iconSm + "</span><span>" + brand.name + " 正在压缩记忆并创建新对话...</span></div>" +
         '<div class="cache-alert-desc">原对话会安全保存在历史记录中，顶部 🔍 随时可搜索回看。</div>' +
         "</div>";
       return;
@@ -2413,7 +2436,12 @@ import { Marked, Renderer, Tokenizer } from "marked";
       autoResize();
     }
 
-    // 顶栏会话名 & 置顶图钉 & 状态
+    // 顶栏品牌图标、会话名 & 置顶图钉 & 状态
+    const activeBrand = resolveBrand(state);
+    if (headerBrandMark) {
+      headerBrandMark.className = "brand-mark " + activeBrand.kind;
+      headerBrandMark.innerHTML = activeBrand.iconSm;
+    }
     const activePinned = Boolean(state.activeSession && state.activeSession.pinned);
     if (sessionPinBadge) {
       sessionPinBadge.style.display = activePinned ? "inline-flex" : "none";
@@ -2473,9 +2501,7 @@ import { Marked, Renderer, Tokenizer } from "marked";
         }
       } else {
         promptInput.placeholder =
-          state.engine === "antigravity"
-            ? "Ask Antigravity anything... (Enter 发送，输入 /flow 开启 5 步研发流)"
-            : "Ask Claude anything... (Enter 发送，输入 /flow 开启 5 步研发流)";
+          "Ask " + activeBrand.name + " anything... (Enter 发送，输入 /flow 开启 5 步研发流)";
       }
     }
 
@@ -2585,13 +2611,14 @@ import { Marked, Renderer, Tokenizer } from "marked";
     const shouldStickBottom =
       messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
 
+    const brand = resolveBrand(state);
     const handoff = state.activeSession && state.activeSession.handoff;
     const renderHandoffCard = (expanded) => {
       if (!handoff) return "";
       return (
         '<details class="handoff-card"' + (expanded ? " open" : "") + ">" +
         '<summary class="handoff-card-head">' +
-        '<span class="handoff-card-title">' + ICON_STAR_SM + " 已压缩记忆，接续「" + escapeHtml(handoff.sourceSessionTitle) + "」</span>" +
+        '<span class="handoff-card-title">' + brand.iconSm + " 已压缩记忆，接续「" + escapeHtml(handoff.sourceSessionTitle) + "」</span>" +
         '<span class="handoff-card-right">' +
         '<span class="handoff-mode-tag">记忆摘要</span>' +
         '<button type="button" class="handoff-source-btn" data-jump-session="' + escapeHtml(handoff.sourceSessionId) + '" title="切回上一轮完整原对话">查看原对话 →</button>' +
@@ -2645,14 +2672,14 @@ import { Marked, Renderer, Tokenizer } from "marked";
       }
       messagesEl.innerHTML =
         '<div class="welcome">' +
-        '<div class="welcome-logo">' + ICON_STAR + "</div>" +
+        '<div class="welcome-logo ' + brand.kind + '">' + brand.icon + "</div>" +
         "<h2>DuDuNiao · 渡渡鸟</h2>" +
         '<div class="welcome-sub">代码留在本地，AI 推理通过加密专线运行于远程服务器</div>' +
         '<div class="ws-badge"><span class="dot ' + escapeHtml(st) + '"></span>' + wsInner + "</div>" +
         '<div class="prompts-list">' +
-        '<button class="prompt-card" data-quick="先帮我概览当前工作区的目录结构和核心模块职责。"><span class="prompt-card-icon">' + ICON_STAR_SM + "</span><span>概览当前项目结构与核心模块</span></button>" +
-        '<button class="prompt-card" data-quick="帮我梳理当前打开文件的核心流程与潜在风险点。"><span class="prompt-card-icon">' + ICON_STAR_SM + "</span><span>梳理当前打开文件的核心逻辑</span></button>" +
-        '<button class="prompt-card" data-quick="帮我评审下当前 git 的所有未提交改动，重点指出潜在 bug 和风险。"><span class="prompt-card-icon">' + ICON_STAR_SM + "</span><span>评审当前 Git 改动并做 Code Review</span></button>" +
+        '<button class="prompt-card" data-quick="先帮我概览当前工作区的目录结构和核心模块职责。"><span class="prompt-card-icon ' + brand.kind + '">' + brand.iconSm + "</span><span>概览当前项目结构与核心模块</span></button>" +
+        '<button class="prompt-card" data-quick="帮我梳理当前打开文件的核心流程与潜在风险点。"><span class="prompt-card-icon ' + brand.kind + '">' + brand.iconSm + "</span><span>梳理当前打开文件的核心逻辑</span></button>" +
+        '<button class="prompt-card" data-quick="帮我评审下当前 git 的所有未提交改动，重点指出潜在 bug 和风险。"><span class="prompt-card-icon ' + brand.kind + '">' + brand.iconSm + "</span><span>评审当前 Git 改动并做 Code Review</span></button>" +
         "</div></div>";
 
       messagesEl.querySelectorAll("[data-quick]").forEach((btn) => {
@@ -3015,10 +3042,11 @@ import { Marked, Renderer, Tokenizer } from "marked";
     }
 
     if (isStreamingThis) {
+      const streamBrand = resolveBrand(currentState);
       html +=
         '<div class="streaming-indicator">' +
-        '<span class="streaming-star">' + ICON_STAR_SM + "</span>" +
-        "<span>Claude 正在处理...</span></div>";
+        '<span class="streaming-star ' + streamBrand.kind + '">' + streamBrand.iconSm + "</span>" +
+        "<span>" + streamBrand.name + " 正在处理...</span></div>";
     } else {
       const parts = [];
       if (m.meta) {

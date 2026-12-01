@@ -259,17 +259,27 @@ export class SetupWizardManager implements vscode.Disposable {
           port: localPort,
           publicBaseUrl: `http://127.0.0.1:${localPort}`,
         };
+        const prevOauth = parsed.oauth ?? {};
+        const prevRedirectHosts = Array.isArray(prevOauth.allowedRedirectHosts)
+          ? prevOauth.allowedRedirectHosts.filter(
+              (item): item is string => typeof item === "string" && item.trim().length > 0
+            )
+          : ["chatgpt.com", "claude.ai", "claude.com", "localhost", "127.0.0.1"];
+        const mergedRedirectHosts = Array.from(
+          new Set([...prevRedirectHosts, "antigravity.google"])
+        );
         parsed.oauth = {
-          ...(parsed.oauth ?? {}),
+          ...prevOauth,
           refreshTokenTtlSeconds: 31536000,
           refreshTokenGraceSeconds: 30,
+          allowedRedirectHosts: mergedRedirectHosts,
         };
         parsed.subagents = {
           ...(parsed.subagents ?? {}),
           enabled: false,
         };
         fs.writeFileSync(cfgPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
-        onLog("安全加固完成：已关闭本地 subagents，OAuth 有效期已设为 365 天。");
+        onLog("安全加固完成：已关闭本地 subagents，OAuth 有效期已设为 365 天，并放行 antigravity.google 回调。");
       } catch (err) {
         onLog(`警告：自动修改 config.jsonc 失败：${String(err)}`);
       }
@@ -1365,13 +1375,16 @@ start_all() {
   echo $! >"$PID_DIR/vnc.pid"
   sleep 1
 
+  # 清除 SSH 环境变量，避免远程桌面内的 agy/claude 误判为纯 SSH 终端而不自动弹出 Chrome
+  unset SSH_CONNECTION SSH_CLIENT SSH_TTY
   export DISPLAY="$DISPLAY_NUM"
   export LANG="en_US.UTF-8"
+  export BROWSER="google-chrome"
   export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"
   xsetroot -solid "#181818" 2>/dev/null || true
   openbox >"$PID_DIR/openbox.log" 2>&1 &
 
-  xterm -fa "DejaVu Sans Mono" -fs 11 -bg "#111111" -fg "#eeeeee" -geometry 96x26+40+40 \\
+  xterm -fa "DejaVu Sans Mono" -fs 10 -bg "#111111" -fg "#eeeeee" -geometry 108x34+30+20 \\
     -xrm 'XTerm*selectToClipboard: true' \\
     -xrm 'XTerm*VT100.translations: #override \\n Ctrl Shift <Key>V: insert-selection(CLIPBOARD) \\n Ctrl Shift <Key>C: copy-selection(CLIPBOARD)' \\
     -T "${termTitle}" \\

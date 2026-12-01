@@ -30,6 +30,13 @@ import {
   ServerProfile,
   profileToBridgeConfig,
 } from "./profileStore";
+import {
+  buildDefaultExportFileName,
+  decryptProfileBundle,
+  encryptProfileBundle,
+  installImportedSshKey,
+  parseEncryptedProfileBundle,
+} from "./profileShare";
 import { HabitSuggestion, SkillManager } from "./skillManager";
 import {
   LocalMcpManager,
@@ -729,6 +736,19 @@ export class SettingsPanel {
         break;
       }
 
+      case "exportProfile": {
+        const source = String(msg.source ?? "server");
+        const form = (msg.config as (Partial<BridgeConfig> & { profileName?: string }) | undefined) ?? undefined;
+        await this.handleExportProfile(source, form);
+        break;
+      }
+
+      case "importProfile": {
+        const source = String(msg.source ?? "server");
+        await this.handleImportProfile(source);
+        break;
+      }
+
       case "pickKeyFile": {
         const picked = await vscode.window.showOpenDialog({
           canSelectMany: false,
@@ -1200,7 +1220,9 @@ export class SettingsPanel {
     }
   }
 
-  private async runConnectionTest(form: Partial<BridgeConfig>): Promise<void> {
+  private async runConnectionTest(
+    form: Partial<BridgeConfig>
+  ): Promise<{ ok: boolean; summary: string }> {
     const base = getBridgeConfig();
     const engine = normalizeEngineType(form.engine ?? base.engine);
     const cliPath = resolveRemoteCliPath({
@@ -1220,21 +1242,23 @@ export class SettingsPanel {
     };
 
     if (!cfg.sshHost || !cfg.sshKeyPath) {
+      const summary = "请先填写服务器地址和本地 SSH 私钥路径。";
       void this.panel.webview.postMessage({
         type: "testResult",
         ok: false,
-        summary: "请先填写服务器地址和本地 SSH 私钥路径。",
+        summary,
       });
-      return;
+      return { ok: false, summary };
     }
 
     if (!fs.existsSync(cfg.sshKeyPath)) {
+      const summary = `找不到本地私钥文件：${cfg.sshKeyPath}`;
       void this.panel.webview.postMessage({
         type: "testResult",
         ok: false,
-        summary: `找不到本地私钥文件：${cfg.sshKeyPath}`,
+        summary,
       });
-      return;
+      return { ok: false, summary };
     }
 
     const proxy = resolveSshProxy(cfg);
@@ -1263,12 +1287,13 @@ export class SettingsPanel {
 
     const elapsed = Date.now() - startAt;
     if (!res.ok) {
+      const summary = `SSH 连接失败（${elapsed}ms${proxy ? `，经由代理 ${proxy.display}` : "，直连"}）：${res.stderr}`;
       void this.panel.webview.postMessage({
         type: "testResult",
         ok: false,
-        summary: `SSH 连接失败（${elapsed}ms${proxy ? `，经由代理 ${proxy.display}` : "，直连"}）：${res.stderr}`,
+        summary,
       });
-      return;
+      return { ok: false, summary };
     }
 
     const map: Record<string, string> = {};
@@ -1279,10 +1304,253 @@ export class SettingsPanel {
       }
     }
     const mcpOk = map.MCP && map.MCP !== "000";
+    const summary = `连接成功（${elapsed}ms · ${proxy ? `代理 ${proxy.host}:${proxy.port}` : "直连"}） | 主机: ${map.HOST || cfg.sshHost} | ${getEngineDisplayName(engine)}: ${map.CLI || "未知"} | 隧道端口 ${cfg.remotePort}: ${mcpOk ? "已连通" : "尚未建立"}`;
     void this.panel.webview.postMessage({
       type: "testResult",
       ok: true,
-      summary: `连接成功（${elapsed}ms · ${proxy ? `代理 ${proxy.host}:${proxy.port}` : "直连"}） | 主机: ${map.HOST || cfg.sshHost} | ${getEngineDisplayName(engine)}: ${map.CLI || "未知"} | 隧道端口 ${cfg.remotePort}: ${mcpOk ? "已连通" : "尚未建立"}`,
+      summary,
+    });
+    return { ok: true, summary };
+  }
+
+  /** 将当前服务器档案连同 SSH 私钥加密导出为单个 .ddn 分享包 */
+  private async handleExportProfile(
+    source: string,
+    form?: Partial<BridgeConfig> & { profileName?: string }
+  ): Promise<void> {
+    const baseProfile =
+      source === "wizard"
+        ? this.getWizardTargetProfile()
+        : this.profiles.getActiveProfile();
+
+    const engine = normalizeEngineType(form?.engine ?? baseProfile.engine);
+    const target: ServerProfile = {
+      ...baseProfile,
+      name: String(form?.profileName ?? baseProfile.name).trim() || baseProfile.name,
+      engine,
+      sshHost: String(form?.sshHost ?? baseProfile.sshHost).trim(),
+      sshUser: String(form?.sshUser ?? baseProfile.sshUser).trim() || "ubuntu",
+      sshPort: Number(form?.sshPort) || baseProfile.sshPort || 22,
+      sshKeyPath: String(form?.sshKeyPath ?? baseProfile.sshKeyPath).trim(),
+      sshProxy: String(form?.sshProxy ?? baseProfile.sshProxy).trim() || "auto",
+      remotePort: Number(form?.remotePort) || baseProfile.remotePort || 7676,
+      remoteClaudePath: resolveRemoteCliPath({
+        engine,
+        remoteClaudePath: String(
+          form?.remoteClaudePath ?? baseProfile.remoteClaudePath ?? ""
+        ),
+      }),
+      model: baseProfile.model ?? "",
+    };
+
+    if (!target.sshHost) {
+      void this.panel.webview.postMessage({
+        type: "toast",
+        ok: false,
+        message: "请先填写服务器地址后再导出分享配置。",
+      });
+      return;
+    }
+
+    const pass1 = await vscode.window.showInputBox({
+      title: `导出「${target.name}」加密分享配置`,
+      prompt: "设置分享加密口令（至少 4 位，用来加密 SSH 私钥与服务器参数；发文件给同事时一并告知口令）",
+      password: true,
+      ignoreFocusOut: true,
+      validateInput: (val) =>
+        val.trim().length < 4 ? "口令至少需要 4 个字符" : undefined,
+    });
+    if (!pass1) {
+      return;
+    }
+
+    const pass2 = await vscode.window.showInputBox({
+      title: "确认加密口令",
+      prompt: "请再次输入刚才设置的分享口令",
+      password: true,
+      ignoreFocusOut: true,
+      validateInput: (val) =>
+        val.trim() !== pass1.trim() ? "两次输入的口令不一致" : undefined,
+    });
+    if (!pass2) {
+      return;
+    }
+
+    let encrypted: { content: string; includesKey: boolean };
+    try {
+      encrypted = encryptProfileBundle(target, pass1);
+    } catch (err) {
+      void this.panel.webview.postMessage({
+        type: "toast",
+        ok: false,
+        message: `导出失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+      return;
+    }
+
+    const defaultFile = path.join(
+      os.homedir(),
+      buildDefaultExportFileName(target)
+    );
+    const saveUri = await vscode.window.showSaveDialog({
+      title: "保存渡渡鸟加密分享配置",
+      saveLabel: "导出分享包",
+      defaultUri: vscode.Uri.file(defaultFile),
+      filters: {
+        "渡渡鸟加密配置": ["ddn"],
+        "所有文件": ["*"],
+      },
+    });
+    if (!saveUri) {
+      return;
+    }
+
+    try {
+      fs.writeFileSync(saveUri.fsPath, encrypted.content, "utf8");
+    } catch (err) {
+      void this.panel.webview.postMessage({
+        type: "toast",
+        ok: false,
+        message: `保存文件失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+      return;
+    }
+
+    this.logger.info("Share", `已加密导出服务器档案「${target.name}」到 ${saveUri.fsPath}`);
+    void this.panel.webview.postMessage({
+      type: "toast",
+      ok: true,
+      message: `已加密导出「${target.name}」${encrypted.includesKey ? "（含 SSH 私钥）" : ""}：${path.basename(saveUri.fsPath)}，把文件和口令发给同事即可一键导入！`,
+    });
+  }
+
+  /** 导入同事收到的 .ddn 加密分享包：解密 -> 私钥自动落盘设权 -> 建档激活 -> 自动验证连通并尝试连接 */
+  private async handleImportProfile(source: string): Promise<void> {
+    const picked = await vscode.window.showOpenDialog({
+      title: "导入渡渡鸟加密服务器配置 (.ddn)",
+      openLabel: "导入配置",
+      canSelectMany: false,
+      defaultUri: vscode.Uri.file(os.homedir()),
+      filters: {
+        "渡渡鸟加密配置": ["ddn"],
+        "所有文件": ["*"],
+      },
+    });
+    if (!picked || !picked[0]) {
+      return;
+    }
+
+    let bundle;
+    try {
+      const rawText = fs.readFileSync(picked[0].fsPath, "utf8");
+      bundle = parseEncryptedProfileBundle(rawText);
+    } catch (err) {
+      void this.panel.webview.postMessage({
+        type: "toast",
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+
+    const hintLabel = `${bundle.hint.name || "服务器配置"} (${getEngineDisplayName(bundle.hint.engine)})`;
+    const passphrase = await vscode.window.showInputBox({
+      title: `解密导入「${hintLabel}」`,
+      prompt: "请输入同事提供的分享加密口令",
+      password: true,
+      ignoreFocusOut: true,
+    });
+    if (!passphrase) {
+      return;
+    }
+
+    let payload;
+    try {
+      payload = decryptProfileBundle(bundle, passphrase);
+    } catch (err) {
+      void this.panel.webview.postMessage({
+        type: "toast",
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+
+    let keyPath = "";
+    if (payload.sshKey) {
+      try {
+        keyPath = await installImportedSshKey(
+          payload.profile.sshHost,
+          payload.profile.sshUser,
+          payload.sshKey
+        );
+      } catch (err) {
+        void this.panel.webview.postMessage({
+          type: "toast",
+          ok: false,
+          message: `保存 SSH 私钥到 ~/.ssh 失败：${err instanceof Error ? err.message : String(err)}`,
+        });
+        return;
+      }
+    }
+
+    const { profile: saved, action } = await this.profiles.upsertImportedProfile(
+      {
+        ...payload.profile,
+        sshKeyPath: keyPath,
+      },
+      true
+    );
+    this.wizardTargetProfileId = saved.id;
+    this.syncState();
+
+    void this.panel.webview.postMessage({
+      type: "importBusy",
+      busy: true,
+      message: `正在验证「${saved.name}」的 SSH 与远程环境...`,
+    });
+
+    const testRes = await this.runConnectionTest(saved);
+    const localStatus = await this.wizard.inspectLocalStatus(getBridgeConfig());
+    this.cachedLocalStatus = localStatus;
+
+    let finalOk = testRes.ok;
+    let finalMsg = "";
+
+    if (testRes.ok) {
+      if (localStatus.devspaceInstalled && localStatus.configExists) {
+        const connected = await this.bridge.connect(true);
+        finalOk = connected;
+        finalMsg = connected
+          ? `已${action === "created" ? "导入" : "更新"}「${saved.name}」并验证通过，隧道已连通，可以直接开始对话！`
+          : `已${action === "created" ? "导入" : "更新"}「${saved.name}」且 SSH 已通，但隧道连接失败：${this.bridge.getState().detail}`;
+      } else {
+        finalOk = true;
+        finalMsg = `已${action === "created" ? "导入" : "更新"}「${saved.name}」且 SSH 验证通过！本机尚未初始化 DevSpace，请切到「新机配置向导 → 第 1 步」点一键安装即可使用。`;
+      }
+    } else {
+      finalOk = false;
+      finalMsg = `已${action === "created" ? "导入" : "更新"}「${saved.name}」（私钥已保存到 ~/.ssh），但自动验证未通过，请检查本机代理或网络后重试。`;
+    }
+
+    if (source === "wizard") {
+      const verifyRes = await this.wizard.verifyRemoteReady(
+        profileToBridgeConfig(getBridgeConfig(), saved),
+        { forwardDevspace: false }
+      );
+      void this.panel.webview.postMessage({
+        type: "wizardVerifyResult",
+        profileId: saved.id,
+        result: verifyRes,
+      });
+    }
+
+    this.syncState();
+    void this.panel.webview.postMessage({ type: "importBusy", busy: false });
+    void this.panel.webview.postMessage({
+      type: "toast",
+      ok: finalOk,
+      message: finalMsg,
     });
   }
 
@@ -1350,10 +1618,14 @@ export class SettingsPanel {
     <!-- Tab 1：服务器与连接 -->
     <div id="tab-server" class="tab-pane active">
     <section class="card" id="section-server">
-      <div class="card-head">
+      <div class="card-head with-actions">
         <div>
           <h2>远程服务器与隧道（支持多 VPS 切换）</h2>
-          <p class="card-desc">可维护多台 VPS / 多个 Claude 账号，互不覆盖；本地 DevSpace 共用，点一下即可秒切服务器。</p>
+          <p class="card-desc">可维护多台 VPS / 多个账号，支持一键加密导出给同事导入并自动验证。</p>
+        </div>
+        <div class="card-head-actions">
+          <button id="exportProfileBtn" class="btn secondary small" type="button" title="将当前服务器参数与 SSH 私钥加密导出为 .ddn 文件发给同事">导出分享包</button>
+          <button id="importProfileBtn" class="btn primary small" type="button" title="导入同事分享的 .ddn 加密配置并自动验证连接">导入新配置</button>
         </div>
       </div>
 
@@ -1773,11 +2045,17 @@ export class SettingsPanel {
 
       <!-- Step 2 -->
       <section class="card">
-        <div class="step-head">
-          <span class="step-num">2</span>
-          <div>
-            <h2>新 VPS 免密配置与一键装机</h2>
-            <p class="card-desc">点「+ 新增服务器档案」只在向导里配新机，不会切换你正在聊天的「主力服务器」，各服务器日志完全隔离。</p>
+        <div class="card-head with-actions">
+          <div class="step-head">
+            <span class="step-num">2</span>
+            <div>
+              <h2>新 VPS 免密配置与一键装机</h2>
+              <p class="card-desc">若同事已发给你 .ddn 加密配置文件，直接点右侧「导入新配置」即可自动填好全部参数与私钥并验证。</p>
+            </div>
+          </div>
+          <div class="card-head-actions">
+            <button id="wizExportProfileBtn" class="btn secondary small" type="button" title="将当前目标档案与 SSH 私钥加密导出为 .ddn 文件">导出分享包</button>
+            <button id="wizImportProfileBtn" class="btn primary small" type="button" title="导入同事分享的 .ddn 加密配置并自动验证">导入新配置</button>
           </div>
         </div>
 

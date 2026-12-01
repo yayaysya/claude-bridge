@@ -45,8 +45,15 @@ with open(cfg_path, "r", encoding="utf-8") as f:
 cfg.setdefault("server", {})["host"] = "127.0.0.1"
 cfg["server"]["port"] = port
 cfg["server"]["publicBaseUrl"] = f"http://127.0.0.1:{port}"
-cfg.setdefault("oauth", {})["refreshTokenTtlSeconds"] = 31536000
-cfg["oauth"]["refreshTokenGraceSeconds"] = 30
+oauth = cfg.setdefault("oauth", {})
+oauth["refreshTokenTtlSeconds"] = 31536000
+oauth["refreshTokenGraceSeconds"] = 30
+allowed_hosts = oauth.get("allowedRedirectHosts")
+if not isinstance(allowed_hosts, list):
+    allowed_hosts = ["chatgpt.com", "claude.ai", "claude.com", "localhost", "127.0.0.1"]
+if "antigravity.google" not in allowed_hosts:
+    allowed_hosts.append("antigravity.google")
+oauth["allowedRedirectHosts"] = allowed_hosts
 if "subagents" in cfg and isinstance(cfg["subagents"], dict):
     cfg["subagents"]["enabled"] = False
 else:

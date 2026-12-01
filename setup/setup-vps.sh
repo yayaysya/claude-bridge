@@ -169,8 +169,11 @@ start_all() {
   sleep 1
 
   # 2. 启动纯色无背景的极简 openbox + 自动弹出终端提示运行 claude
+  # 清除 SSH 环境变量，避免远程桌面内的 CLI 误判为纯 SSH 终端而不自动弹出 Chrome
+  unset SSH_CONNECTION SSH_CLIENT SSH_TTY
   export DISPLAY="\$DISPLAY_NUM"
   export LANG="en_US.UTF-8"
+  export BROWSER="google-chrome"
   export PATH="\$HOME/.local/bin:\$HOME/.npm-global/bin:\$PATH"
 
   # 纯深灰单色底（无壁纸、无图标、无动画特效，压缩率极高）
@@ -178,7 +181,7 @@ start_all() {
   openbox >"\$PID_DIR/openbox.log" 2>&1 &
 
   # 居中自动打开一个干净终端（支持 Ctrl+Shift+V / Ctrl+Shift+C 剪贴板粘贴与复制）
-  xterm -fa "DejaVu Sans Mono" -fs 11 -bg "#111111" -fg "#eeeeee" -geometry 96x26+40+40 \
+  xterm -fa "DejaVu Sans Mono" -fs 10 -bg "#111111" -fg "#eeeeee" -geometry 108x34+30+20 \
     -xrm 'XTerm*selectToClipboard: true' \
     -xrm 'XTerm*VT100.translations: #override \n Ctrl Shift <Key>V: insert-selection(CLIPBOARD) \n Ctrl Shift <Key>C: copy-selection(CLIPBOARD)' \
     -T "Claude Login Terminal" \

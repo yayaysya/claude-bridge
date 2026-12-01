@@ -1608,8 +1608,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   <div class="app">
     <header class="header">
       <div class="header-left">
+        <svg aria-hidden="true" width="0" height="0" style="position:absolute;overflow:hidden;pointer-events:none">
+          <defs>
+            <linearGradient id="ddn-gemini-grad" x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#4285F4"/>
+              <stop offset="52%" stop-color="#9B72CB"/>
+              <stop offset="100%" stop-color="#D96570"/>
+            </linearGradient>
+          </defs>
+        </svg>
         <button id="sessionTrigger" class="session-trigger" title="切换历史会话">
-          <span class="brand-mark">
+          <span id="headerBrandMark" class="brand-mark">
             <svg width="16" height="13" viewBox="0 0 18 14" fill="currentColor" shape-rendering="crispEdges">
               <path fill-rule="evenodd" clip-rule="evenodd" d="M2 1H16V4H18V7H16V9H15V13H13V9H12V13H10V9H8V13H6V9H5V13H3V9H2V7H0V4H2V1ZM5 4V6H7V4H5ZM11 4V6H13V4H11Z"/>
             </svg>
@@ -1624,7 +1633,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         </button>
       </div>
       <div class="header-right">
-        <button id="quotaBtn" class="quota-pill" title="查看远程 Claude 额度与上下文占用">
+        <button id="quotaBtn" class="quota-pill" title="查看远程额度与上下文占用">
           <span id="quotaText">额度</span>
         </button>
         <button id="statusBtn" class="status-dot-btn" title="点击一键连接或重连">
@@ -1642,7 +1651,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             <path d="M12 5v14M5 12h14"/>
           </svg>
         </button>
-        <button id="terminalBtn" class="icon-btn" title="打开原生远程 Claude 终端">
+        <button id="terminalBtn" class="icon-btn" title="打开原生远程 CLI 终端">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="4 17 10 11 4 5"/>
             <line x1="12" y1="19" x2="20" y2="19"/>
@@ -1703,7 +1712,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             </button>
           </div>
           <div class="composer-bar-right">
-            <button id="handoffBtn" class="icon-btn" title="压缩记忆并开新对话（由 Claude 总结当前进度，省额度）" style="display:none;">
+            <button id="handoffBtn" class="icon-btn" title="压缩记忆并开新对话（由当前 AI 总结进度，省额度）" style="display:none;">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M5 12h14"/>
                 <path d="M13 5l7 7-7 7"/>

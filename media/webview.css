@@ -1556,6 +1556,12 @@ body {
   margin-bottom: 14px;
 }
 
+.welcome-logo.gemini {
+  background: rgba(66, 133, 244, 0.12);
+  border-color: rgba(155, 114, 203, 0.34);
+  color: #6b8afd;
+}
+
 .welcome h2 {
   margin: 0 0 6px;
   font-size: 16px;
@@ -2116,10 +2122,20 @@ details.tool-row summary:hover {
   animation: botHop 0.9s ease-in-out infinite;
 }
 
+.streaming-star.gemini {
+  color: #6b8afd;
+  animation: geminiSparkle 1.4s ease-in-out infinite;
+}
+
 @keyframes botHop {
   0%, 100% { transform: translateY(0) scale(1); }
   45% { transform: translateY(-2.5px) scale(1.04); }
   65% { transform: translateY(0.5px) scale(0.97); }
+}
+
+@keyframes geminiSparkle {
+  0%, 100% { transform: scale(1) rotate(0deg); opacity: 0.92; }
+  50% { transform: scale(1.16) rotate(18deg); opacity: 1; }
 }
 
 .msg-footer {

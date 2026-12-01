@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import * as net from "net";
+import * as os from "os";
 import * as path from "path";
 import { ChildProcess, execFile, spawn } from "child_process";
 import * as vscode from "vscode";
@@ -231,8 +232,55 @@ export class BridgeManager implements vscode.Disposable {
     return true;
   }
 
+  /** 确保本地 ~/.devspace/config.jsonc 放行 antigravity.google OAuth 回调域名（兼容旧配置平滑升级） */
+  private ensureDevspaceAntigravityRedirectAllowed(): boolean {
+    const cfgPath = path.join(os.homedir(), ".devspace", "config.jsonc");
+    if (!fs.existsSync(cfgPath)) {
+      return false;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as Record<
+        string,
+        Record<string, unknown>
+      >;
+      const prevOauth = parsed.oauth ?? {};
+      const prevHosts = Array.isArray(prevOauth.allowedRedirectHosts)
+        ? prevOauth.allowedRedirectHosts.filter(
+            (item): item is string => typeof item === "string" && item.trim().length > 0
+          )
+        : ["chatgpt.com", "claude.ai", "claude.com", "localhost", "127.0.0.1"];
+      if (prevHosts.includes("antigravity.google")) {
+        return false;
+      }
+      parsed.oauth = {
+        ...prevOauth,
+        allowedRedirectHosts: [...prevHosts, "antigravity.google"],
+      };
+      fs.writeFileSync(cfgPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+      this.logger.info(
+        "DevSpace",
+        "已自动将 antigravity.google 加入 ~/.devspace/config.jsonc 的 allowedRedirectHosts"
+      );
+      return true;
+    } catch (err) {
+      this.logger.warn("DevSpace", `检查 config.jsonc 回调白名单失败：${String(err)}`);
+      return false;
+    }
+  }
+
   /** 确保本地 DevSpace MCP 正常监听 */
   private async ensureDevspace(cfg: BridgeConfig): Promise<boolean> {
+    const configUpdated = this.ensureDevspaceAntigravityRedirectAllowed();
+    if (configUpdated && this.devspaceProc) {
+      try {
+        this.devspaceProc.kill("SIGTERM");
+      } catch {
+        // 忽略
+      }
+      this.devspaceProc = undefined;
+      await this.delay(400);
+    }
+
     const alreadyListening = await this.isTcpListening("127.0.0.1", cfg.localPort);
     if (alreadyListening) {
       this.logger.info(
