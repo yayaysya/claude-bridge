@@ -491,9 +491,51 @@ export class LocalMcpManager implements vscode.Disposable {
           "LocalMCP",
           `本地 MCP 桥接网关已监听 http://127.0.0.1:${targetPort}/mcp/<name>`
         );
+        this.warmUpEnabledWorkers();
         resolve(targetPort);
       });
     });
+  }
+
+  /** 后台静默预热已启用的本地 MCP（完成 initialize 握手），让远程 AI 首次调用毫秒级就绪 */
+  private warmUpEnabledWorkers(): void {
+    for (const srv of this.servers) {
+      if (!srv.enabled) {
+        continue;
+      }
+      void (async () => {
+        try {
+          const worker = await this.getOrStartWorker(srv);
+          if (worker.initialized) {
+            return;
+          }
+          const initResp = await this.sendJsonRpc(worker, {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-03-26",
+              capabilities: {},
+              clientInfo: { name: "duduniao-warmup", version: "0.6.1" },
+            },
+          });
+          if (!initResp.error && initResp.result && typeof initResp.result === "object") {
+            worker.initResult = initResp.result as Record<string, unknown>;
+            this.sendNotification(worker, {
+              jsonrpc: "2.0",
+              method: "notifications/initialized",
+            });
+            worker.initialized = true;
+            this.logger.info("LocalMCP", `[${srv.name}] 后台预热就绪`);
+          }
+        } catch (err) {
+          this.logger.warn(
+            "LocalMCP",
+            `[${srv.name}] 后台预热失败（将在实际调用时重试）: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      })();
+    }
   }
 
   /**
@@ -821,8 +863,9 @@ export class LocalMcpManager implements vscode.Disposable {
 
   /**
    * 分发单条 JSON-RPC 消息至本机 stdio 子进程
-   * - 针对跨轮次重复发来的 `initialize` / `notifications/initialized` 直接复用已就绪子进程的握手结果，
-   *   避免 Python MCP SDK 拒绝二次 initialize 同时保留内网登录态缓存。
+   * - 秒拒 `server/discover` 与 `subscriptions/listen`（MCP 2026 长轮询监听方法）：
+   *   按官方协商规范返回 -32601 使 Claude Code 立即回退到标准高速 initialize 握手，避免长监听请求卡满 35s 超时；
+   * - 跨轮次重复发来的 `initialize` / `notifications/initialized` 直接复用已就绪子进程的握手结果。
    */
   private async dispatchSingleRpc(
     worker: ManagedStdioWorker,
@@ -831,6 +874,20 @@ export class LocalMcpManager implements vscode.Disposable {
     this.touchWorker(worker);
     const hasId = msg.id !== undefined && msg.id !== null;
     const rpcMethod = typeof msg.method === "string" ? msg.method : "";
+
+    if (
+      hasId &&
+      (rpcMethod === "server/discover" || rpcMethod === "subscriptions/listen")
+    ) {
+      return {
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: {
+          code: -32601,
+          message: `Method not found: ${rpcMethod}`,
+        },
+      };
+    }
 
     if (!hasId) {
       if (rpcMethod === "notifications/initialized") {
@@ -999,10 +1056,15 @@ export class LocalMcpManager implements vscode.Disposable {
     const clientId = (msg.id as string | number) ?? bridgeId;
     const outbound = { ...msg, id: bridgeId };
 
+    const rpcMethod = typeof msg.method === "string" ? msg.method : "unknown";
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
         worker.pending.delete(bridgeId);
-        reject(new Error(`本地 MCP [${worker.name}] 响应超时 (${RPC_TIMEOUT_MS / 1000}s)`));
+        reject(
+          new Error(
+            `本地 MCP [${worker.name}] 请求 ${rpcMethod} 响应超时 (${RPC_TIMEOUT_MS / 1000}s)`
+          )
+        );
       }, RPC_TIMEOUT_MS);
 
       worker.pending.set(bridgeId, { resolve, reject, timer, clientId });
