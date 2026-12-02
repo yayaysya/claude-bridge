@@ -538,3 +538,8 @@ export function getActiveWorkspacePath(): string | undefined {
   }
   return folders[0].uri.fsPath;
 }
+
+/** 获取当前扩展宿主的 VS Code 安装目录，用于定位内置搜索程序。 */
+export function getVsCodeAppRoot(): string {
+  return vscode.env.appRoot;
+}

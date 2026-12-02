@@ -102,9 +102,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (st.status === "connected" && prevBridgeStatus !== "connected") {
         void chatProvider.refreshQuota();
         const cfg = getBridgeConfig();
-        if (cfg.syncLocalRules) {
-          void rulesSync.sync(cfg, { force: false });
-        }
+        void rulesSync.sync(cfg, { includeLocal: cfg.syncLocalRules });
         if (cfg.syncLocalSkills) {
           void skillManager.syncToRemote(cfg, { force: false });
         }

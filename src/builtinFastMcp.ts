@@ -2,7 +2,8 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { execFile, spawnSync } from "child_process";
-import { expandHomePath, getActiveWorkspacePath } from "./config";
+import { minimatch } from "minimatch";
+import { expandHomePath, getActiveWorkspacePath, getVsCodeAppRoot } from "./config";
 
 export const BUILTIN_FAST_MCP_NAME = "ddn-fast";
 
@@ -26,19 +27,26 @@ const IGNORED_DIRS = new Set([
   ".vscode-test",
 ]);
 
-let cachedHasRg: boolean | undefined;
+const FALLBACK_FILE_LIMIT = 20_000;
+const FALLBACK_NOTICE = `[fallback scan limited to ${FALLBACK_FILE_LIMIT} files, results may be incomplete]`;
+let cachedRipgrep: string | null | undefined;
 
-function hasRipgrep(): boolean {
-  if (cachedHasRg !== undefined) {
-    return cachedHasRg;
+function resolveRipgrepPath(): string | undefined {
+  if (cachedRipgrep === undefined) {
+    const root = getVsCodeAppRoot();
+    const binary = process.platform === "win32" ? "rg.exe" : "rg";
+    const candidates = [
+      path.join(root, "node_modules/@vscode/ripgrep/bin", binary),
+      path.join(root, "node_modules.asar.unpacked/@vscode/ripgrep/bin", binary),
+      path.join(root, "node_modules/@vscode/ripgrep-universal/bin", `${process.platform}-${process.arch}`, binary),
+      "rg",
+    ];
+    cachedRipgrep = candidates.find(candidate =>
+      spawnSync(candidate, ["--version"], { stdio: "ignore", timeout: 2000 }).status === 0
+    ) ?? null;
+    console.info("[ddn-fast] 搜索程序:", cachedRipgrep ?? "Node 备用扫描");
   }
-  try {
-    const res = spawnSync("rg", ["--version"], { stdio: "ignore", timeout: 2000 });
-    cachedHasRg = res.status === 0;
-  } catch {
-    cachedHasRg = false;
-  }
-  return cachedHasRg;
+  return cachedRipgrep ?? undefined;
 }
 
 /** 读取本机允许访问的项目根目录集合（DevSpace allowedRoots + 当前 VS Code 打开的工作区） */
@@ -102,15 +110,11 @@ function isInsideAllowedRoots(candidatePath: string, allowedRoots: string[]): bo
 }
 
 function resolveSafeCwd(rawCwd: unknown): { ok: true; cwd: string; roots: string[] } | { ok: false; error: string } {
-  const roots = getAllowedRoots();
-  const fallbackWs = getActiveWorkspacePath() || roots[0] || "";
-  const requested = typeof rawCwd === "string" && rawCwd.trim()
-    ? expandHomePath(rawCwd.trim())
-    : fallbackWs;
-
-  if (!requested) {
-    return { ok: false, error: "No active workspace or DevSpace allowedRoots configured." };
+  if (typeof rawCwd !== "string" || !rawCwd.trim()) {
+    return { ok: false, error: "cwd is required" };
   }
+  const roots = getAllowedRoots();
+  const requested = expandHomePath(rawCwd.trim());
   const resolved = path.resolve(requested);
   if (!fs.existsSync(resolved)) {
     return { ok: false, error: `Workspace directory does not exist: ${resolved}` };
@@ -339,14 +343,14 @@ function execFileText(
   });
 }
 
-function walkProjectFilesFallback(rootDir: string, limit = 1500): string[] {
+async function walkProjectFilesFallback(rootDir: string): Promise<string[]> {
   const results: string[] = [];
   const stack: string[] = [rootDir];
-  while (stack.length > 0 && results.length < limit) {
+  while (stack.length > 0 && results.length < FALLBACK_FILE_LIMIT) {
     const dir = stack.pop()!;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -357,7 +361,7 @@ function walkProjectFilesFallback(rootDir: string, limit = 1500): string[] {
         stack.push(full);
       } else if (ent.isFile()) {
         results.push(full);
-        if (results.length >= limit) break;
+        if (results.length >= FALLBACK_FILE_LIMIT) break;
       }
     }
   }
@@ -387,38 +391,45 @@ async function runSingleSearchQuery(
     if (!allowedGit.has(sub)) {
       return `[Denied git subcommand '${sub}'; allowed read-only: status, diff, log, show, branch]`;
     }
+    const blocked = tokens.find(arg =>
+      ["--output", "--no-index", "--ext-diff", "--textconv"].some(prefix => arg.startsWith(prefix))
+    );
+    if (blocked) return `[Denied git argument: ${blocked}]`;
     const res = await execFileText("git", tokens, targetDir, 8000);
     const out = (res.stdout || res.stderr || "(clean)").trim();
     return out.length > 6000 ? `${out.slice(0, 6000)}\n... [truncated]` : out;
   }
 
+  const rg = resolveRipgrepPath();
   if (qType === "files") {
-    let relFiles: string[] = [];
-    if (hasRipgrep()) {
-      const res = await execFileText("rg", ["--files"], targetDir, 6000);
-      relFiles = res.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const glob = /[*?\[]/.test(pattern);
+    let filtered: string[];
+    if (rg) {
+      const args = glob ? ["--files", "--iglob", pattern] : ["--files"];
+      const res = await execFileText(rg, args, targetDir, 6000);
+      if (res.code !== 0 && (res.code !== 1 || res.stderr)) return `[rg: ${res.stderr}]`;
+      filtered = res.stdout.split(/\r?\n/).filter(Boolean);
     } else {
-      relFiles = walkProjectFilesFallback(targetDir, 2000).map((f) =>
-        path.relative(targetDir, f)
-      );
+      const files = await walkProjectFilesFallback(targetDir);
+      filtered = files.map(file => path.relative(targetDir, file).split(path.sep).join("/"));
+      if (glob) {
+        filtered = filtered.filter(file => minimatch(file, pattern, {
+          nocase: true, matchBase: true, nonegate: true, nocomment: true,
+        }));
+      }
     }
-    const filtered =
-      !pattern || pattern === "*"
-        ? relFiles
-        : (() => {
-            const needle = pattern.replace(/\*/g, "").toLowerCase();
-            return relFiles.filter((f) => f.toLowerCase().includes(needle));
-          })();
+    if (!glob) filtered = filtered.filter(file => file.toLowerCase().includes(pattern.toLowerCase()));
     const sliced = filtered.slice(0, maxRes);
     const more = filtered.length > maxRes ? `\n... (${filtered.length - maxRes} more files)` : "";
-    return sliced.length > 0 ? `${sliced.join("\n")}${more}` : "(no matching files)";
+    const result = sliced.length > 0 ? `${sliced.join("\n")}${more}` : "(no matching files)";
+    return rg ? result : `${result}\n${FALLBACK_NOTICE}`;
   }
 
   if (!pattern) {
     return "[Empty search pattern]";
   }
 
-  if (hasRipgrep()) {
+  if (rg) {
     const rgArgs = ["--line-number", "--no-heading", "--color", "never", "-m", String(maxRes)];
     if (qType === "text") {
       rgArgs.push("-F");
@@ -431,7 +442,8 @@ async function runSingleSearchQuery(
       rgArgs.push("-C", String(ctx));
     }
     rgArgs.push("--", pattern, targetDir);
-    const res = await execFileText("rg", rgArgs, baseCwd, 8000);
+    const res = await execFileText(rg, rgArgs, baseCwd, 8000);
+    if (res.code !== 0 && (res.code !== 1 || res.stderr)) return `[rg: ${res.stderr}]`;
     if (!res.stdout.trim()) {
       return "(no matches)";
     }
@@ -444,7 +456,7 @@ async function runSingleSearchQuery(
   }
 
   // 无 rg 时的纯 Node 兜底搜索（如纯 Windows 同事环境）
-  const files = walkProjectFilesFallback(targetDir, 1200);
+  const files = await walkProjectFilesFallback(targetDir);
   const flags = q.caseSensitive === false ? "i" : "";
   let matcher: RegExp;
   try {
@@ -460,9 +472,9 @@ async function runSingleSearchQuery(
   for (const file of files) {
     if (hits.length >= maxRes) break;
     try {
-      const st = fs.statSync(file);
+      const st = await fs.promises.stat(file);
       if (st.size > 1024 * 1024) continue;
-      const buf = fs.readFileSync(file);
+      const buf = await fs.promises.readFile(file);
       if (buf.includes(0)) continue; // 跳过二进制文件
       const lines = buf.toString("utf8").split(/\r?\n/);
       const rel = path.relative(baseCwd, file);
@@ -476,7 +488,7 @@ async function runSingleSearchQuery(
       // 忽略不可读文件
     }
   }
-  return hits.length > 0 ? hits.join("\n") : "(no matches)";
+  return `${hits.length ? hits.join("\n") : "(no matches)"}\n${FALLBACK_NOTICE}`;
 }
 
 async function executeBatchSearch(args: Record<string, unknown>): Promise<string> {
@@ -499,7 +511,7 @@ async function executeBatchSearch(args: Record<string, unknown>): Promise<string
 
   const joined = results.join("\n\n");
   if (joined.length > MAX_TOTAL_SEARCH_CHARS) {
-    return `${joined.slice(0, MAX_TOTAL_SEARCH_CHARS)}\n... [batch_search output capped at ${MAX_TOTAL_SEARCH_CHARS} chars]`;
+    return `${joined.slice(0, MAX_TOTAL_SEARCH_CHARS)}\n... [batch_search output capped at ${MAX_TOTAL_SEARCH_CHARS} chars]${joined.includes(FALLBACK_NOTICE) ? "\n" + FALLBACK_NOTICE : ""}`;
   }
   return joined;
 }
@@ -538,7 +550,7 @@ const FAST_TOOLS_SCHEMA = [
           description: "Optional per-file char cap (default 12000, max 24000).",
         },
       },
-      required: ["files"],
+      required: ["cwd", "files"],
     },
   },
   {
@@ -588,7 +600,7 @@ const FAST_TOOLS_SCHEMA = [
           },
         },
       },
-      required: ["queries"],
+      required: ["cwd", "queries"],
     },
   },
 ];

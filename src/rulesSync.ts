@@ -11,18 +11,10 @@ import {
   normalizeEngineType,
 } from "./config";
 
+import { buildRoutingBlock, ROUTING_MARKER_START, ROUTING_MARKER_END } from "./routingRules";
+
 const MARKER_START = "<!-- EC2-CLAUDE-BRIDGE:LOCAL-RULES:START -->";
 const MARKER_END = "<!-- EC2-CLAUDE-BRIDGE:LOCAL-RULES:END -->";
-
-const DEFAULT_ROUTING_HEADER = `# Workspace Routing & Fast Batching Rule (ddn-fast + DevSpace MCP)
-
-You are running on a remote host, while the user's actual code repositories live on their local machine and are exposed through \`ddn-fast\` (read-only batch reader/searcher) and \`devspace\` MCP servers.
-
-## Mandatory Rules
-1. For code exploration, file listing, regex/text/git search, symbol outlines, and reading multiple files, ALWAYS prefer \`ddn-fast\` (\`batch_read\` up to 15 files/outlines in 1 call; \`batch_search\` up to 10 queries in 1 call — no \`open_workspace\` needed, do not read mcp/*.json schemas first).
-2. Use \`devspace\` MCP for editing/writing files and running build/test commands (\`edit\`, \`write\`, \`bash\`, \`show_changes\`). Never read 5+ files one-by-one serially; batch parallel calls in the same turn and cap \`bash\` output (e.g. \`head -n 80\`) to avoid truncated temp-file spills.
-3. Do NOT use remote host filesystem/shell tools to look for or modify the user's project source code unless explicitly asked to inspect this remote machine itself.
-`;
 
 export interface RulesSyncResult {
   ok: boolean;
@@ -49,7 +41,7 @@ export class RulesSyncManager {
   /** 读取本地配置的所有规则文件并同步至远程 ~/.claude/CLAUDE.md */
   public async sync(
     cfg: BridgeConfig,
-    options?: { force?: boolean }
+    options?: { force?: boolean; includeLocal?: boolean }
   ): Promise<RulesSyncResult> {
     if (!cfg.sshHost || !cfg.sshUser || !cfg.sshKeyPath) {
       return {
@@ -66,7 +58,7 @@ export class RulesSyncManager {
         : ["~/.claude/CLAUDE.md"];
 
     const existingFiles: Array<{ filePath: string; content: string }> = [];
-    for (const rawPath of configuredPaths) {
+    for (const rawPath of options?.includeLocal === false ? [] : configuredPaths) {
       const resolved = expandHomePath(rawPath);
       if (!resolved || !fs.existsSync(resolved)) {
         continue;
@@ -85,15 +77,6 @@ export class RulesSyncManager {
       }
     }
 
-    if (existingFiles.length === 0) {
-      return {
-        ok: false,
-        files: [],
-        bytes: 0,
-        message: `未找到可同步的本地规则文件（检查路径：${configuredPaths.join(", ")}）`,
-      };
-    }
-
     const mergedBody = existingFiles
       .map((item) => {
         if (existingFiles.length === 1) {
@@ -105,9 +88,10 @@ export class RulesSyncManager {
 
     const engine = normalizeEngineType(cfg.engine);
     const remoteRulePath = getRemoteRulesPath(engine);
+    const routingBlock = buildRoutingBlock();
     const hash = crypto
       .createHash("sha256")
-      .update(`${engine}:${cfg.sshHost}:${cfg.sshUser}:${remoteRulePath}\n${mergedBody}`)
+      .update(`${engine}:${cfg.sshHost}:${cfg.sshPort}:${cfg.sshUser}:${remoteRulePath}\n${routingBlock}\n${mergedBody}`)
       .digest("hex");
 
     const savedHash =
@@ -118,7 +102,7 @@ export class RulesSyncManager {
         ok: true,
         skippedUnchanged: true,
         files: existingFiles.map((f) => f.filePath),
-        bytes: Buffer.byteLength(mergedBody, "utf8"),
+        bytes: Buffer.byteLength(routingBlock + mergedBody, "utf8"),
         message: "本地规则文件无变化，已跳过重复同步。",
       };
     }
@@ -127,33 +111,43 @@ export class RulesSyncManager {
       targetPath: remoteRulePath,
       markerStart: MARKER_START,
       markerEnd: MARKER_END,
-      defaultHeader: DEFAULT_ROUTING_HEADER,
+      routingBlock,
+      routingStart: ROUTING_MARKER_START,
+      routingEnd: ROUTING_MARKER_END,
       localRules: mergedBody,
     });
 
     // 在远程使用 python3 安全做标记区块合并，避免 shell 转义问题
-    const remoteScript = [
-      "python3 -c '",
-      "import json, os, sys",
-      "data = json.loads(sys.stdin.read())",
-      "target = os.path.expanduser(data[\"targetPath\"])",
-      "os.makedirs(os.path.dirname(target), exist_ok=True)",
-      "existing = open(target, \"r\", encoding=\"utf-8\").read() if os.path.exists(target) else \"\"",
-      "s, e = data[\"markerStart\"], data[\"markerEnd\"]",
-      "block = s + \"\\n\" + data[\"localRules\"].strip() + \"\\n\" + e",
-      "if s in existing and e in existing and existing.index(s) < existing.index(e):",
-      "    before = existing[:existing.index(s)].rstrip()",
-      "    after = existing[existing.index(e) + len(e):].lstrip()",
-      "    parts = [p for p in [before, block, after] if p]",
-      "    updated = \"\\n\\n\".join(parts) + \"\\n\"",
-      "else:",
-      "    base = existing.strip() if existing.strip() else data[\"defaultHeader\"].strip()",
-      "    updated = base + \"\\n\\n\" + block + \"\\n\"",
-      "with open(target, \"w\", encoding=\"utf-8\") as f:",
-      "    f.write(updated)",
-      "print(len(updated.encode(\"utf-8\")))",
-      "'",
-    ].join("\n");
+    const remoteScript = `python3 -c '
+import json, os, sys
+data = json.load(sys.stdin)
+target = os.path.expanduser(data["targetPath"])
+os.makedirs(os.path.dirname(target), exist_ok=True)
+existing = ""
+if os.path.exists(target):
+    with open(target, encoding="utf-8", newline="") as f:
+        existing = f.read()
+
+def merge(text, start, end, block, prepend):
+    left = text.find(start)
+    right = text.find(end)
+    if left >= 0 or right >= 0:
+        if left < 0 or right < left:
+            sys.exit("Incomplete rule markers: " + start)
+        return text[:left] + block + text[right + len(end):]
+    if prepend:
+        return block + "\\n\\n" + text
+    return text + "\\n\\n" + block + "\\n"
+
+updated = merge(existing, data["routingStart"], data["routingEnd"], data["routingBlock"], True)
+if data["localRules"]:
+    start, end = data["markerStart"], data["markerEnd"]
+    block = "\\n".join([start, data["localRules"], end])
+    updated = merge(updated, start, end, block, False)
+if updated != existing:
+    with open(target, "w", encoding="utf-8", newline="") as f:
+        f.write(updated)
+'`;
 
     const sshArgs = [
       ...buildBaseSshArgs(cfg, { batchMode: true }),
@@ -201,7 +195,7 @@ export class RulesSyncManager {
     }
 
     await this.state.update(RULES_HASH_STORAGE_KEY, hash);
-    const totalBytes = Buffer.byteLength(mergedBody, "utf8");
+    const totalBytes = Buffer.byteLength(routingBlock + mergedBody, "utf8");
     const fileNames = existingFiles.map((f) => path.basename(f.filePath)).join(", ");
     this.output.appendLine(
       `[RulesSync] 同步成功: ${fileNames} (${totalBytes} bytes)`
@@ -210,7 +204,7 @@ export class RulesSyncManager {
       ok: true,
       files: existingFiles.map((f) => f.filePath),
       bytes: totalBytes,
-      message: `已同步本地规则（${fileNames}，${totalBytes} 字节）到远程 ${remoteRulePath}`,
+      message: `已同步路由规则${fileNames ? "及 " + fileNames : ""}（${totalBytes} 字节）到远程 ${remoteRulePath}`,
     };
   }
 }

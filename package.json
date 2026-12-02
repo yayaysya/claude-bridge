@@ -310,6 +310,7 @@
     "@vscode/vsce": "^3.4.0",
     "esbuild": "^0.25.0",
     "marked": "^15.0.0",
+    "minimatch": "^10.2.6",
     "typescript": "^5.8.0"
   }
 }

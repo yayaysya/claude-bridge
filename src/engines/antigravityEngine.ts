@@ -423,11 +423,13 @@ export class AntigravityEngine implements IAgentEngine {
 
     // 首轮对话在正文前附加轻量工作区路由提示、ddn-fast 批量加速约定与本地 HTML 预览约定
     let effectivePrompt = prompt;
-    if (!claudeSessionId) {
-      const workspacePath = getActiveWorkspacePath();
-      if (workspacePath) {
+    const workspacePath = getActiveWorkspacePath();
+    if (workspacePath) {
+      if (!claudeSessionId) {
         const hint = `[Active local VS Code workspace: ${workspacePath}. SPEED RULE: Prefer \`ddn-fast\` MCP tools directly (without reading mcp/*.json schemas first): \`batch_search({ cwd: "${workspacePath}", queries: [{ type: "files"|"regex"|"text"|"git", pattern, subPath? }] })\` to list/search up to 10 queries in 1 call, and \`batch_read({ cwd: "${workspacePath}", files: [{ path, startLine?, endLine?, outlineOnly? }] })\` to read up to 15 files/outlines in 1 call (no open_workspace needed). Use \`devspace\` MCP for edits/writes/build commands; if using \`devspace__read\`, batch parallel calls in one turn with explicit line limits, and cap \`bash\` output to <=80 lines to avoid truncated output.txt spills. Never touch the remote VPS filesystem, and write any HTML preview to ${workspacePath}/.superpowers/previews/<name>.html.]`;
         effectivePrompt = `${hint}\n\n${prompt}`;
+      } else {
+        effectivePrompt = `[Local workspace: ${workspacePath}]\n\n${prompt}`;
       }
     }
 

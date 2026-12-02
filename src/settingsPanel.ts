@@ -1402,6 +1402,13 @@ export class SettingsPanel {
       return;
     }
 
+    const confirm = await vscode.window.showWarningMessage(
+      ".ddn 包含当前 Linux 用户的 SSH 私钥。多人同时使用同一用户可能互相断开隧道。请先为同事创建独立用户，并分配独立远程端口，再导出该用户的档案。",
+      { modal: true },
+      "继续导出"
+    );
+    if (confirm !== "继续导出") return;
+
     const pass1 = await vscode.window.showInputBox({
       title: `导出「${target.name}」加密分享配置`,
       prompt: "设置分享加密口令（至少 4 位，用来加密 SSH 私钥与服务器参数；发文件给同事时一并告知口令）",
@@ -1564,6 +1571,7 @@ export class SettingsPanel {
     const localStatus = await this.wizard.inspectLocalStatus(getBridgeConfig());
     this.cachedLocalStatus = localStatus;
 
+    let offerCopyOwnerPassword = false;
     let finalOk = testRes.ok;
     let finalMsg = "";
 
@@ -1571,8 +1579,9 @@ export class SettingsPanel {
       if (localStatus.devspaceInstalled && localStatus.configExists) {
         const connected = await this.bridge.connect(true);
         finalOk = connected;
+        offerCopyOwnerPassword = connected && Boolean(localStatus.ownerToken);
         finalMsg = connected
-          ? `已${action === "created" ? "导入" : "更新"}「${saved.name}」并验证通过，隧道已连通，可以直接开始对话！`
+          ? `已${action === "created" ? "导入" : "更新"}「${saved.name}」并验证通过，隧道已连通。首次使用请在远程 /mcp 授权 devspace，输入本机的 Owner Password（向导第 1 步可复制）。`
           : `已${action === "created" ? "导入" : "更新"}「${saved.name}」且 SSH 已通，但隧道连接失败：${this.bridge.getState().detail}`;
       } else {
         finalOk = true;
@@ -1600,6 +1609,7 @@ export class SettingsPanel {
     void this.panel.webview.postMessage({
       type: "toast",
       ok: finalOk,
+      offerCopyOwnerPassword,
       message: finalMsg,
     });
   }

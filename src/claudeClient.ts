@@ -43,6 +43,14 @@ export const CLAUDE_PRESET_MODELS: EngineModelOption[] = [
   { value: "claude-haiku-5-5", short: "claude-haiku-5-5", title: "claude-haiku-5-5", desc: "极速轻量问答" },
 ];
 
+const CLAUDE_REMOTE_DISALLOWED_TOOLS = [
+  "Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Glob", "Grep", "LS", "Bash",
+];
+
+function buildClaudeWorkspaceHint(workspacePath: string): string {
+  return `Active local workspace: ${workspacePath}. Pass cwd=${JSON.stringify(workspacePath)} to every ddn-fast call. Follow the routing rules in CLAUDE.md. HTML previews go to ${workspacePath}/.superpowers/previews/<name>.html.`;
+}
+
 const TOOL_LABEL_MAP: Record<string, string> = {
   "mcp__ddn-fast__batch_read": "极速批量读文件",
   "mcp__ddn-fast__batch_search": "极速批量搜索",
@@ -199,6 +207,7 @@ export class ClaudeClient {
         "--verbose",
         "--permission-mode",
         "plan",
+        "--disallowedTools", ...CLAUDE_REMOTE_DISALLOWED_TOOLS,
         "--max-turns",
         "1",
       ];
@@ -409,6 +418,7 @@ export class ClaudeClient {
       "--verbose",
       "--permission-mode",
       shellQuote(cfg.permissionMode),
+      "--disallowedTools", ...CLAUDE_REMOTE_DISALLOWED_TOOLS,
     ];
 
     if (hasImages) {
@@ -427,18 +437,9 @@ export class ClaudeClient {
       claudeArgs.push("--resume", shellQuote(claudeSessionId));
     }
 
-    // 仅在首轮注入当前 VS Code 工作区路由提示、批量快读加速约定与本地 HTML 预览约定
-    if (!claudeSessionId) {
-      const workspacePath = getActiveWorkspacePath();
-      if (workspacePath) {
-        const hint = [
-          `Current active local workspace in VS Code: ${workspacePath}.`,
-          `FAST EXPLORATION RULE: Always prefer the built-in \`ddn-fast\` MCP tools (\`batch_read\` and \`batch_search\` with \`cwd: "${workspacePath}"\`) for listing files, searching regex/text/git, reading symbol outlines, and reading multiple files in ONE batched call — no \`open_workspace\` needed! Never read 5+ files one-by-one serially.`,
-          `Use \`devspace\` MCP for editing/writing files and running build/test commands (\`edit\`, \`write\`, \`bash\`, \`show_changes\`). If calling \`devspace__read\`, issue parallel calls in the same turn with a larger line \`limit\` to avoid paging the same file repeatedly, and cap \`bash\` output (e.g. \`head -n 80\`).`,
-          `IMPORTANT: Never generate claude.ai/artifact/... links or start remote localhost preview servers. For interactive HTML pages or diagrams, write a self-contained .html file into ${workspacePath}/.superpowers/previews/<name>.html via devspace.`,
-        ].join(" ");
-        claudeArgs.push("--append-system-prompt", shellQuote(hint));
-      }
+    const workspacePath = getActiveWorkspacePath();
+    if (workspacePath) {
+      claudeArgs.push("--append-system-prompt", shellQuote(buildClaudeWorkspaceHint(workspacePath)));
     }
 
     const remoteCmd = `export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"; exec ${claudeArgs.join(" ")}`;

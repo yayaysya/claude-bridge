@@ -71,20 +71,6 @@ echo "[4/5] 注册用户级 DevSpace MCP 并写入默认路由规则..."
 claude mcp remove devspace -s user >/dev/null 2>&1 || true
 claude mcp add --scope user --transport http devspace "http://127.0.0.1:${REMOTE_PORT}/mcp"
 
-mkdir -p "$HOME/.claude"
-if [[ ! -f "$HOME/.claude/CLAUDE.md" ]]; then
-  cat > "$HOME/.claude/CLAUDE.md" << 'EOF'
-# Workspace Routing Rule (DevSpace MCP)
-
-You are running on a remote host, while the user's actual code repositories live on their local machine and are exposed through the `devspace` MCP server.
-
-## Mandatory Rules
-1. Always prefer `devspace` MCP tools to open, browse, search, read, edit, and run commands in the user's local project directories.
-2. Do NOT use remote host filesystem tools (`Read`, `Edit`, `Write`, `Glob`, `Grep`, `Bash`) to look for or modify the user's project source code unless explicitly asked to inspect this remote machine itself.
-3. Keep all file operations strictly inside the user-specified local workspace exposed by DevSpace.
-EOF
-fi
-
 if [[ "${WITH_DESKTOP}" == "true" ]]; then
   echo "[5/5] 安装极简 noVNC 临时登录桌面（openbox 无背景 + TigerVNC 16位色 + Google Chrome）..."
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \

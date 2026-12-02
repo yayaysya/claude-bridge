@@ -1485,6 +1485,13 @@
         importLocalMcpBtn.textContent = "解析导入并同步到远程";
       }
       showToast(Boolean(msg.ok), msg.message || "");
+      if (msg.offerCopyOwnerPassword) {
+        clearTimeout(toastTimer);
+        const button = document.createElement("button");
+        button.textContent = "复制本机 Owner Password";
+        button.addEventListener("click", copyOwnerPassword);
+        toastBar.appendChild(button);
+      }
     }
   });
 

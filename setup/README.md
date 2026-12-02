@@ -28,5 +28,5 @@
 2. **准备本地电脑（一次性约 3 分钟）**
    * 见 [02-local-setup.md](02-local-setup.md)，运行 `setup-local.sh`（或 `setup-local.ps1`）安装并初始化 DevSpace，记下 `Owner password`。
 3. **安装并配置 VS Code 插件（1 分钟）**
-   * 安装 `claude-bridge-*.vsix` → 打开右上角 `⚙ → 打开可视化设置中心` → 填入 VPS IP、用户名和私钥 `.pem` → 点击「测试连接」并「保存并重连」→ 打开终端输入 `/mcp` 填一次密码完成授权（365 天有效）。
+   * 安装 `claude-bridge-*.vsix` → 打开右上角 `⚙ → 打开可视化设置中心` → 填入 VPS IP、用户名和私钥 `.pem` → 点击「测试连接」并「保存并重连」→ 打开终端输入 `/mcp` 使用本机的 DevSpace Owner Password（向导第 1 步可复制）完成授权（365 天有效）。
    * 完成后即可停掉 VPS 远程桌面服务省内存，之后日常开发全部在本地 VS Code 内完成。
