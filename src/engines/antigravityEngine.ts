@@ -35,6 +35,8 @@ export const ANTIGRAVITY_PRESET_MODELS: EngineModelOption[] = [
 ];
 
 const AGY_TOOL_LABEL_MAP: Record<string, string> = {
+  batch_read: "极速批量读文件",
+  batch_search: "极速批量搜索",
   open_workspace: "DevSpace · 打开工作区",
   read: "DevSpace · 读取文件",
   edit: "DevSpace · 编辑文件",
@@ -370,6 +372,7 @@ export class AntigravityEngine implements IAgentEngine {
       const planSettings = JSON.stringify({
         permissions: {
           allow: [
+            "mcp(ddn-fast/*)",
             "mcp(devspace/open_workspace)",
             "mcp(devspace/read)",
             "mcp(devspace/show_changes)",
@@ -383,6 +386,7 @@ export class AntigravityEngine implements IAgentEngine {
       const strictSettings = JSON.stringify({
         permissions: {
           allow: [
+            "mcp(ddn-fast/*)",
             "mcp(devspace/open_workspace)",
             "mcp(devspace/read)",
             "mcp(devspace/show_changes)",
@@ -417,12 +421,12 @@ export class AntigravityEngine implements IAgentEngine {
       agyArgs.push("--conversation", shellQuote(claudeSessionId));
     }
 
-    // 首轮对话在正文前附加轻量工作区路由提示与本地 HTML 预览约定
+    // 首轮对话在正文前附加轻量工作区路由提示、ddn-fast 批量加速约定与本地 HTML 预览约定
     let effectivePrompt = prompt;
     if (!claudeSessionId) {
       const workspacePath = getActiveWorkspacePath();
       if (workspacePath) {
-        const hint = `[Active local VS Code workspace: ${workspacePath}. Always use the \`devspace\` MCP server tools to open, read, search, edit, and run commands in this local project. Never operate on the remote VPS filesystem, and never send external artifact URLs or remote localhost links — if an HTML UI mockup or visual diagram is needed, write a self-contained .html file into ${workspacePath}/.superpowers/previews/<name>.html.]`;
+        const hint = `[Active local VS Code workspace: ${workspacePath}. SPEED RULE: Prefer \`ddn-fast\` MCP tools directly (without reading mcp/*.json schemas first): \`batch_search({ cwd: "${workspacePath}", queries: [{ type: "files"|"regex"|"text"|"git", pattern, subPath? }] })\` to list/search up to 10 queries in 1 call, and \`batch_read({ cwd: "${workspacePath}", files: [{ path, startLine?, endLine?, outlineOnly? }] })\` to read up to 15 files/outlines in 1 call (no open_workspace needed). Use \`devspace\` MCP for edits/writes/build commands; if using \`devspace__read\`, batch parallel calls in one turn with explicit line limits, and cap \`bash\` output to <=80 lines to avoid truncated output.txt spills. Never touch the remote VPS filesystem, and write any HTML preview to ${workspacePath}/.superpowers/previews/<name>.html.]`;
         effectivePrompt = `${hint}\n\n${prompt}`;
       }
     }
@@ -907,7 +911,7 @@ function buildAgyToolRecord(
 
   const lower = effectiveName.toLowerCase();
   const isDevspace = lower.includes("devspace");
-  const shortKey = effectiveName.replace(/^(mcp[_-]+)?devspace[_/:-]+/i, "");
+  const shortKey = effectiveName.replace(/^(mcp[_-]+)?(devspace|ddn-fast)[_/:-]+/i, "");
 
   let displayName = AGY_TOOL_LABEL_MAP[shortKey] ?? AGY_TOOL_LABEL_MAP[effectiveName];
   if (!displayName) {
@@ -932,10 +936,25 @@ function buildAgyToolRecord(
     "query",
   ]);
 
-  let inputSummary = filePath || command || "";
-  if (!inputSummary) {
-    const firstVal = Object.values(effectiveInput).find((v) => typeof v === "string");
-    inputSummary = typeof firstVal === "string" ? firstVal : "";
+  let inputSummary = "";
+  if (Array.isArray(effectiveInput.files) && effectiveInput.files.length > 0) {
+    const names = effectiveInput.files
+      .slice(0, 3)
+      .map((f) => String((f as Record<string, unknown>)?.path ?? "").split("/").pop() || "")
+      .filter(Boolean);
+    inputSummary = `${effectiveInput.files.length} 个文件: ${names.join(", ")}${effectiveInput.files.length > 3 ? "..." : ""}`;
+  } else if (Array.isArray(effectiveInput.queries) && effectiveInput.queries.length > 0) {
+    const pats = effectiveInput.queries
+      .slice(0, 3)
+      .map((q) => String((q as Record<string, unknown>)?.pattern ?? ""))
+      .filter(Boolean);
+    inputSummary = `${effectiveInput.queries.length} 组查询: ${pats.join(" | ")}${effectiveInput.queries.length > 3 ? "..." : ""}`;
+  } else {
+    inputSummary = filePath || command || "";
+    if (!inputSummary) {
+      const firstVal = Object.values(effectiveInput).find((v) => typeof v === "string");
+      inputSummary = typeof firstVal === "string" ? firstVal : "";
+    }
   }
 
   let inputRaw = "";

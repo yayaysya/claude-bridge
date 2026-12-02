@@ -1202,8 +1202,9 @@ if not isinstance(perms, dict):
     perms = {}
 allow = list(perms.get("allow") or [])
 deny = list(perms.get("deny") or [])
-if "mcp(devspace/*)" not in allow:
-    allow.append("mcp(devspace/*)")
+for rule in ("mcp(devspace/*)", "mcp(ddn-fast/*)"):
+    if rule not in allow:
+        allow.append(rule)
 for rule in ("write_file(*)", "command(*)"):
     if rule not in deny:
         deny.append(rule)
@@ -1217,14 +1218,14 @@ PY_EOF
 mkdir -p "$HOME/.gemini"
 if [ ! -f "$HOME/.gemini/GEMINI.md" ]; then
   cat > "$HOME/.gemini/GEMINI.md" << 'RULE_EOF'
-# Workspace Routing Rule (DevSpace MCP)
+# Workspace Routing & Fast Batching Rule (ddn-fast + DevSpace MCP)
 
-You are running on a remote host, while the user's actual code repositories live on their local machine and are exposed through the \`devspace\` MCP server.
+You are running on a remote host, while the user's actual code repositories live on their local machine and are exposed through \`ddn-fast\` and \`devspace\` MCP servers.
 
 ## Mandatory Rules
-1. Always use \`devspace\` MCP tools to open, browse, search, read, edit, and run commands in the user's local project directories.
-2. Do NOT use remote host filesystem or shell tools (\`view_file\`, \`write_to_file\`, \`replace_file_content\`, \`run_command\`) to look for or modify the user's project source code unless explicitly asked to inspect this remote machine itself.
-3. Keep all file operations strictly inside the user-specified local workspace exposed by DevSpace.
+1. Always prefer \`ddn-fast\` MCP (\`batch_read\`, \`batch_search\`, no \`open_workspace\` needed, do NOT read mcp/*.json schemas first) to list files, search regex/text/git, and read up to 15 files/outlines in a single batched call.
+2. Use \`devspace\` MCP for edits, writes, and build/test commands (\`edit\`, \`write\`, \`bash\`, \`show_changes\`). Never read 5+ files one-by-one serially; cap \`bash\` output (<=80 lines) to avoid temp-file spills.
+3. Do NOT use remote host filesystem or shell tools (\`view_file\`, \`write_to_file\`, \`replace_file_content\`, \`run_command\`) to look for or modify the user's project source code unless explicitly asked to inspect this remote machine itself.
 RULE_EOF
 fi`
       : `echo "[3/5] 检查并安装 Claude Code CLI..."
@@ -1235,19 +1236,23 @@ if ! command -v claude >/dev/null 2>&1; then
 fi
 echo "Claude CLI: $(claude --version 2>/dev/null || echo installed)"
 
-echo "[4/5] 注册用户级 DevSpace MCP (127.0.0.1:${opts.remotePort})..."
+echo "[4/5] 注册用户级 DevSpace MCP (127.0.0.1:${opts.remotePort}) 与加速网关..."
 claude mcp remove devspace -s user >/dev/null 2>&1 || true
 claude mcp add --scope user --transport http devspace "http://127.0.0.1:${opts.remotePort}/mcp"
+claude mcp remove ddn-fast -s user >/dev/null 2>&1 || true
+claude mcp add --scope user --transport http ddn-fast "http://127.0.0.1:${opts.remotePort + 10000}/mcp/ddn-fast" || true
 
 mkdir -p "$HOME/.claude"
 if [ ! -f "$HOME/.claude/CLAUDE.md" ]; then
   cat > "$HOME/.claude/CLAUDE.md" << 'RULE_EOF'
-# Workspace Routing Rule (DevSpace MCP)
+# Workspace Routing & Fast Batching Rule (ddn-fast + DevSpace MCP)
 
-You are running on a remote host, while the user's actual code repositories live on their local machine and are exposed through the \`devspace\` MCP server.
+You are running on a remote host, while the user's actual code repositories live on their local machine and are exposed through \`ddn-fast\` and \`devspace\` MCP servers.
 
 ## Mandatory Rules
-1. Always prefer \`devspace\` MCP tools to open, browse, search, read, edit, and run commands in the user's local project directories.
+1. Always prefer \`ddn-fast\` MCP (\`batch_read\`, \`batch_search\`, no \`open_workspace\` needed) to list files, search regex/text/git, and read up to 15 files/outlines in a single batched call.
+2. Use \`devspace\` MCP for edits, writes, and build/test commands (\`edit\`, \`write\`, \`bash\`, \`show_changes\`). Never read 5+ files one-by-one serially; cap \`bash\` output (<=80 lines).
+3. Do NOT use remote host filesystem tools (\`Read\`, \`Edit\`, \`Write\`, \`Glob\`, \`Grep\`, \`Bash\`) to look for or modify the user's project source code unless explicitly asked to inspect this remote machine itself.
 2. Do NOT use remote host filesystem tools (\`Read\`, \`Edit\`, \`Write\`, \`Glob\`, \`Grep\`, \`Bash\`) to look for or modify the user's project source code unless explicitly asked to inspect this remote machine itself.
 3. Keep all file operations strictly inside the user-specified local workspace exposed by DevSpace.
 RULE_EOF

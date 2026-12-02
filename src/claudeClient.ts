@@ -44,6 +44,8 @@ export const CLAUDE_PRESET_MODELS: EngineModelOption[] = [
 ];
 
 const TOOL_LABEL_MAP: Record<string, string> = {
+  "mcp__ddn-fast__batch_read": "极速批量读文件",
+  "mcp__ddn-fast__batch_search": "极速批量搜索",
   mcp__devspace__open_workspace: "DevSpace · 打开工作区",
   mcp__devspace__read: "DevSpace · 读取文件",
   mcp__devspace__edit: "DevSpace · 编辑文件",
@@ -425,13 +427,15 @@ export class ClaudeClient {
       claudeArgs.push("--resume", shellQuote(claudeSessionId));
     }
 
-    // 仅在首轮注入当前 VS Code 工作区路由提示与本地 HTML 预览约定，禁止发打不开的 claude.ai/artifact 链接
+    // 仅在首轮注入当前 VS Code 工作区路由提示、批量快读加速约定与本地 HTML 预览约定
     if (!claudeSessionId) {
       const workspacePath = getActiveWorkspacePath();
       if (workspacePath) {
         const hint = [
-          `Current active local workspace in VS Code: ${workspacePath}. Use devspace MCP tools to open and operate on files in this local project.`,
-          `IMPORTANT: The user's local browser is NOT logged into claude.ai and cannot access remote VPS ports. Never generate claude.ai/artifact/... links or start remote localhost preview servers. Whenever you want to show an interactive HTML page, UI mockup, comparison page, or visual diagram, write a self-contained .html file into ${workspacePath}/.superpowers/previews/<name>.html via devspace so the user can open it in one click in their local browser.`,
+          `Current active local workspace in VS Code: ${workspacePath}.`,
+          `FAST EXPLORATION RULE: Always prefer the built-in \`ddn-fast\` MCP tools (\`batch_read\` and \`batch_search\` with \`cwd: "${workspacePath}"\`) for listing files, searching regex/text/git, reading symbol outlines, and reading multiple files in ONE batched call — no \`open_workspace\` needed! Never read 5+ files one-by-one serially.`,
+          `Use \`devspace\` MCP for editing/writing files and running build/test commands (\`edit\`, \`write\`, \`bash\`, \`show_changes\`). If calling \`devspace__read\`, issue parallel calls in the same turn with a larger line \`limit\` to avoid paging the same file repeatedly, and cap \`bash\` output (e.g. \`head -n 80\`).`,
+          `IMPORTANT: Never generate claude.ai/artifact/... links or start remote localhost preview servers. For interactive HTML pages or diagrams, write a self-contained .html file into ${workspacePath}/.superpowers/previews/<name>.html via devspace.`,
         ].join(" ");
         claudeArgs.push("--append-system-prompt", shellQuote(hint));
       }
@@ -845,7 +849,19 @@ function buildToolRecord(
   const commandStr = pickFirstString(input, ["command", "cmd", "query", "pattern"]);
 
   let inputSummary = "";
-  if (candidatePath) {
+  if (Array.isArray(input.files) && input.files.length > 0) {
+    const names = input.files
+      .slice(0, 3)
+      .map((f) => String((f as Record<string, unknown>)?.path ?? "").split("/").pop() || "")
+      .filter(Boolean);
+    inputSummary = `${input.files.length} 个文件: ${names.join(", ")}${input.files.length > 3 ? "..." : ""}`;
+  } else if (Array.isArray(input.queries) && input.queries.length > 0) {
+    const pats = input.queries
+      .slice(0, 3)
+      .map((q) => String((q as Record<string, unknown>)?.pattern ?? ""))
+      .filter(Boolean);
+    inputSummary = `${input.queries.length} 组查询: ${pats.join(" | ")}${input.queries.length > 3 ? "..." : ""}`;
+  } else if (candidatePath) {
     inputSummary = candidatePath;
   } else if (commandStr) {
     inputSummary = truncateText(commandStr, 100);

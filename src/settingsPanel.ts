@@ -1157,7 +1157,7 @@ export class SettingsPanel {
               await this.bridge.connect(true);
             }
           }
-          const res = await this.localMcps.syncToRemote(cfg);
+          const res = await this.localMcps.syncToRemote(cfg, [], { force: true });
           this.syncState();
           void this.panel.webview.postMessage({
             type: "toast",

@@ -24,6 +24,7 @@ import {
   shellQuote,
 } from "./config";
 import { BridgeLogger } from "./logger";
+import { BUILTIN_FAST_MCP_NAME, handleBuiltinFastMcpRpc } from "./builtinFastMcp";
 
 /** 单条本地 stdio MCP 服务配置（持久化存储在 ~/.claude-bridge/local-mcps.json） */
 export interface LocalMcpServerConfig {
@@ -349,6 +350,7 @@ export class LocalMcpManager implements vscode.Disposable {
   private httpServer: http.Server | undefined;
   private listenPort = 0;
   private readonly workers = new Map<string, ManagedStdioWorker>();
+  private readonly syncedRemoteFingerprints = new Set<string>();
 
   private readonly changeEmitter = new vscode.EventEmitter<void>();
   public readonly onDidChange = this.changeEmitter.event;
@@ -370,7 +372,8 @@ export class LocalMcpManager implements vscode.Disposable {
   }
 
   public hasEnabledServers(): boolean {
-    return this.servers.some((s) => s.enabled);
+    // 内置 ddn-fast 批量快读/快搜服务常驻开启，确保双端口隧道与远程注册自动生效
+    return true;
   }
 
   public getGatewayStatus(cfg: Pick<BridgeConfig, "localPort" | "remotePort">): {
@@ -383,7 +386,7 @@ export class LocalMcpManager implements vscode.Disposable {
       listening: Boolean(this.httpServer && this.listenPort > 0),
       localGatewayPort: this.listenPort || deriveMcpGatewayPort(cfg.localPort),
       remoteGatewayPort: deriveMcpGatewayPort(cfg.remotePort),
-      runningWorkers: Array.from(this.workers.keys()),
+      runningWorkers: [BUILTIN_FAST_MCP_NAME, ...Array.from(this.workers.keys())],
     };
   }
 
@@ -629,7 +632,8 @@ export class LocalMcpManager implements vscode.Disposable {
    */
   public async syncToRemote(
     cfg: BridgeConfig,
-    extraRemoveNames: string[] = []
+    extraRemoveNames: string[] = [],
+    options?: { force?: boolean }
   ): Promise<LocalMcpSyncResult> {
     if (!cfg.sshHost || !cfg.sshKeyPath) {
       return {
@@ -644,21 +648,34 @@ export class LocalMcpManager implements vscode.Disposable {
     const engine = normalizeEngineType(cfg.engine);
     const cliBin = shellQuote(resolveRemoteCliPath(cfg));
 
-    const enabledList = this.servers.filter((s) => s.enabled);
+    const userEnabledNames = this.servers
+      .filter((s) => s.enabled && s.name !== BUILTIN_FAST_MCP_NAME)
+      .map((s) => s.name);
+    const enabledNames = [BUILTIN_FAST_MCP_NAME, ...userEnabledNames];
+
     const disabledNames = new Set<string>([
       ...this.servers.filter((s) => !s.enabled).map((s) => s.name),
       ...extraRemoveNames.map((n) => sanitizeMcpName(n)).filter(Boolean),
     ]);
-    for (const en of enabledList) {
-      disabledNames.delete(en.name);
+    for (const en of enabledNames) {
+      disabledNames.delete(en);
     }
 
-    if (enabledList.length === 0 && disabledNames.size === 0) {
+    const syncFingerprint = JSON.stringify({
+      host: cfg.sshHost,
+      port: cfg.sshPort,
+      user: cfg.sshUser,
+      engine,
+      remoteGatewayPort,
+      enabled: enabledNames,
+      disabled: Array.from(disabledNames),
+    });
+    if (!options?.force && extraRemoveNames.length === 0 && this.syncedRemoteFingerprints.has(syncFingerprint)) {
       return {
         ok: true,
-        syncedCount: 0,
+        syncedCount: enabledNames.length,
         removedCount: 0,
-        message: "当前没有需要同步的本地 MCP 配置。",
+        message: "远程 MCP 注册无变化，已跳过重复同步。",
       };
     }
 
@@ -666,29 +683,39 @@ export class LocalMcpManager implements vscode.Disposable {
       'export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"',
     ];
 
-    for (const rmName of disabledNames) {
-      if (engine === "antigravity") {
+    if (engine === "antigravity") {
+      for (const rmName of disabledNames) {
         cmds.push(`${cliBin} mcp remove ${shellQuote(rmName)} >/dev/null 2>&1 || true`);
-      } else {
+      }
+      for (const name of enabledNames) {
+        const mcpUrl = `http://127.0.0.1:${remoteGatewayPort}/mcp/${name}`;
+        cmds.push(`${cliBin} mcp remove ${shellQuote(name)} >/dev/null 2>&1 || true`);
+        cmds.push(`${cliBin} mcp add --type http ${shellQuote(name)} ${shellQuote(mcpUrl)} || true`);
+      }
+      const pyMeta = Buffer.from(
+        JSON.stringify({
+          port: remoteGatewayPort,
+          enabled: enabledNames,
+          disabled: Array.from(disabledNames),
+        }),
+        "utf8"
+      ).toString("base64");
+      cmds.push(
+        `python3 -c 'import base64,json,os; d=json.loads(base64.b64decode("${pyMeta}").decode()); mp=os.path.expanduser("~/.gemini/config/mcp_config.json"); os.makedirs(os.path.dirname(mp),exist_ok=True); cfg=json.loads(open(mp).read()) if os.path.exists(mp) else {}; s=cfg.get("mcpServers") if isinstance(cfg.get("mcpServers"),dict) else {}; [s.pop(k,None) for k in d["disabled"]]; [s.update({k:{"serverUrl":f"http://127.0.0.1:{d[\\"port\\"]}/mcp/{k}","timeoutSeconds":120}}) for k in d["enabled"]]; cfg["mcpServers"]=s; open(mp,"w").write(json.dumps(cfg,indent=2)); sp=os.path.expanduser("~/.gemini/antigravity-cli/settings.json"); os.makedirs(os.path.dirname(sp),exist_ok=True); sc=json.loads(open(sp).read()) if os.path.exists(sp) else {}; pm=sc.get("permissions") if isinstance(sc.get("permissions"),dict) else {}; al=list(pm.get("allow") or []); [al.append(f"mcp({k}/*)") for k in d["enabled"] if f"mcp({k}/*)" not in al]; pm["allow"]=al; sc["permissions"]=pm; open(sp,"w").write(json.dumps(sc,indent=2))'`
+      );
+    } else {
+      for (const rmName of disabledNames) {
         cmds.push(
           `${cliBin} mcp remove --scope user ${shellQuote(rmName)} >/dev/null 2>&1 || ${cliBin} mcp remove ${shellQuote(rmName)} >/dev/null 2>&1 || true`
         );
       }
-    }
-
-    for (const srv of enabledList) {
-      const mcpUrl = `http://127.0.0.1:${remoteGatewayPort}/mcp/${srv.name}`;
-      if (engine === "antigravity") {
-        cmds.push(`${cliBin} mcp remove ${shellQuote(srv.name)} >/dev/null 2>&1 || true`);
+      for (const name of enabledNames) {
+        const mcpUrl = `http://127.0.0.1:${remoteGatewayPort}/mcp/${name}`;
         cmds.push(
-          `${cliBin} mcp add --transport http ${shellQuote(srv.name)} ${shellQuote(mcpUrl)}`
-        );
-      } else {
-        cmds.push(
-          `${cliBin} mcp remove --scope user ${shellQuote(srv.name)} >/dev/null 2>&1 || true`
+          `${cliBin} mcp remove --scope user ${shellQuote(name)} >/dev/null 2>&1 || true`
         );
         cmds.push(
-          `${cliBin} mcp add --scope user --transport http ${shellQuote(srv.name)} ${shellQuote(mcpUrl)}`
+          `${cliBin} mcp add --scope user --transport http ${shellQuote(name)} ${shellQuote(mcpUrl)}`
         );
       }
     }
@@ -702,7 +729,7 @@ export class LocalMcpManager implements vscode.Disposable {
 
     this.logger.info(
       "LocalMCP",
-      `同步本地 MCP 到远程 (${engine}): 启用 ${enabledList.map((s) => s.name).join(",") || "无"} | 摘除 ${Array.from(disabledNames).join(",") || "无"}`
+      `同步本地 MCP 到远程 (${engine}): 启用 ${enabledNames.join(",")} | 摘除 ${Array.from(disabledNames).join(",") || "无"}`
     );
 
     return new Promise<LocalMcpSyncResult>((resolve) => {
@@ -722,16 +749,17 @@ export class LocalMcpManager implements vscode.Disposable {
             });
             return;
           }
+          this.syncedRemoteFingerprints.add(syncFingerprint);
           const summaryParts: string[] = [];
-          if (enabledList.length > 0) {
-            summaryParts.push(`已注册 ${enabledList.map((s) => s.name).join("、")}`);
+          if (enabledNames.length > 0) {
+            summaryParts.push(`已注册 ${enabledNames.join("、")}`);
           }
           if (disabledNames.size > 0) {
             summaryParts.push(`已停用摘除 ${Array.from(disabledNames).join("、")}`);
           }
           resolve({
             ok: true,
-            syncedCount: enabledList.length,
+            syncedCount: enabledNames.length,
             removedCount: disabledNames.size,
             message: `远程 MCP 同步完成（${summaryParts.join("；")}，端口 :${remoteGatewayPort}）。`,
           });
@@ -752,7 +780,7 @@ export class LocalMcpManager implements vscode.Disposable {
         res.end(
           JSON.stringify({
             ok: true,
-            enabled: this.servers.filter((s) => s.enabled).map((s) => s.name),
+            enabled: [BUILTIN_FAST_MCP_NAME, ...this.servers.filter((s) => s.enabled).map((s) => s.name)],
           })
         );
         return;
@@ -766,8 +794,11 @@ export class LocalMcpManager implements vscode.Disposable {
       }
 
       const serverName = match[1].toLowerCase();
-      const srvCfg = this.servers.find((s) => s.name === serverName && s.enabled);
-      if (!srvCfg) {
+      const isBuiltinFast = serverName === BUILTIN_FAST_MCP_NAME;
+      const srvCfg = isBuiltinFast
+        ? undefined
+        : this.servers.find((s) => s.name === serverName && s.enabled);
+      if (!isBuiltinFast && !srvCfg) {
         res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ error: `Local MCP '${serverName}' is not configured or disabled` }));
         return;
@@ -812,7 +843,42 @@ export class LocalMcpManager implements vscode.Disposable {
         return;
       }
 
-      const worker = await this.getOrStartWorker(srvCfg);
+      if (isBuiltinFast) {
+        if (Array.isArray(parsed)) {
+          const responses: Array<Record<string, unknown>> = [];
+          for (const item of parsed) {
+            const out = await handleBuiltinFastMcpRpc(item as Record<string, unknown>);
+            if (out) {
+              responses.push(out);
+            }
+          }
+          if (responses.length === 0) {
+            res.writeHead(202, { "Mcp-Session-Id": "ddn-fast-builtin" });
+            res.end();
+          } else {
+            res.writeHead(200, {
+              "Content-Type": "application/json; charset=utf-8",
+              "Mcp-Session-Id": "ddn-fast-builtin",
+            });
+            res.end(JSON.stringify(responses));
+          }
+          return;
+        }
+        const out = await handleBuiltinFastMcpRpc(parsed as Record<string, unknown>);
+        if (!out) {
+          res.writeHead(202, { "Mcp-Session-Id": "ddn-fast-builtin" });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Mcp-Session-Id": "ddn-fast-builtin",
+        });
+        res.end(JSON.stringify(out));
+        return;
+      }
+
+      const worker = await this.getOrStartWorker(srvCfg!);
 
       if (Array.isArray(parsed)) {
         const responses: Array<Record<string, unknown>> = [];

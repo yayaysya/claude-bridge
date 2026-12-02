@@ -1108,6 +1108,12 @@ import { Marked, Renderer, Tokenizer } from "marked";
 
   function formatToolVerb(toolName) {
     const map = {
+      "mcp__ddn-fast__batch_read": "BatchRead",
+      "mcp__ddn-fast__batch_search": "BatchSearch",
+      "ddn-fast__batch_read": "BatchRead",
+      "ddn-fast__batch_search": "BatchSearch",
+      batch_read: "BatchRead",
+      batch_search: "BatchSearch",
       mcp__devspace__open_workspace: "Workspace",
       mcp__devspace__read: "Read",
       mcp__devspace__edit: "Edit",

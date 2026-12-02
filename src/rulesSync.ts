@@ -14,13 +14,14 @@ import {
 const MARKER_START = "<!-- EC2-CLAUDE-BRIDGE:LOCAL-RULES:START -->";
 const MARKER_END = "<!-- EC2-CLAUDE-BRIDGE:LOCAL-RULES:END -->";
 
-const DEFAULT_ROUTING_HEADER = `# Workspace Routing Rule (DevSpace MCP)
+const DEFAULT_ROUTING_HEADER = `# Workspace Routing & Fast Batching Rule (ddn-fast + DevSpace MCP)
 
-You are running on a remote host, while the user's actual code repositories live on their local machine and are exposed through the \`devspace\` MCP server.
+You are running on a remote host, while the user's actual code repositories live on their local machine and are exposed through \`ddn-fast\` (read-only batch reader/searcher) and \`devspace\` MCP servers.
 
 ## Mandatory Rules
-1. Always prefer \`devspace\` MCP tools to open, browse, search, read, edit, and run commands in the user's local project directories.
-2. Do NOT use remote host filesystem tools (\`Read\`, \`Edit\`, \`Write\`, \`Glob\`, \`Grep\`, \`Bash\`) to look for or modify the user's project source code unless explicitly asked to inspect this remote machine itself.
+1. For code exploration, file listing, regex/text/git search, symbol outlines, and reading multiple files, ALWAYS prefer \`ddn-fast\` (\`batch_read\` up to 15 files/outlines in 1 call; \`batch_search\` up to 10 queries in 1 call — no \`open_workspace\` needed, do not read mcp/*.json schemas first).
+2. Use \`devspace\` MCP for editing/writing files and running build/test commands (\`edit\`, \`write\`, \`bash\`, \`show_changes\`). Never read 5+ files one-by-one serially; batch parallel calls in the same turn and cap \`bash\` output (e.g. \`head -n 80\`) to avoid truncated temp-file spills.
+3. Do NOT use remote host filesystem/shell tools to look for or modify the user's project source code unless explicitly asked to inspect this remote machine itself.
 `;
 
 export interface RulesSyncResult {
