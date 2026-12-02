@@ -7,6 +7,28 @@ import * as vscode from "vscode";
 let extensionRootPath = "";
 let cachedHasNativeNc: boolean | undefined;
 
+/** 活跃服务器档案覆盖快照（由 ProfileStore 注入，避免 WSL Machine/User settings.json 作用域冲突导致引擎和模型不同步） */
+export interface ActiveProfileOverlay {
+  engine: AgentEngineType;
+  sshHost: string;
+  sshUser: string;
+  sshPort: number;
+  sshKeyPath: string;
+  sshProxy: string;
+  remotePort: number;
+  remoteClaudePath: string;
+  model?: string;
+}
+
+let activeProfileResolver: (() => ActiveProfileOverlay | undefined) | undefined;
+
+/** 注册当前活跃服务器档案读取器，让 getBridgeConfig() 始终以 ProfileStore 活跃档案为准 */
+export function setActiveProfileResolver(
+  resolver: () => ActiveProfileOverlay | undefined
+): void {
+  activeProfileResolver = resolver;
+}
+
 /** 注入扩展根目录路径，用于定位内置跨平台 proxyBridge.js */
 export function setExtensionRootPath(rootDir: string): void {
   extensionRootPath = rootDir;
@@ -193,28 +215,45 @@ export function getBridgeConfig(): BridgeConfig {
   const engineRaw = readCompat<string>(cfg, legacy, "engine", "claude").trim();
   const resolvedEngine = normalizeEngineType(engineRaw);
 
+  const active = activeProfileResolver ? activeProfileResolver() : undefined;
+  const finalEngine = active ? normalizeEngineType(active.engine) : resolvedEngine;
+  const finalRemoteCli = active
+    ? resolveRemoteCliPath({
+        engine: finalEngine,
+        remoteClaudePath: active.remoteClaudePath,
+      })
+    : readCompat<string>(cfg, legacy, "remoteClaudePath", "claude").trim();
+
   return {
-    engine: resolvedEngine,
-    sshHost: readCompat<string>(cfg, legacy, "sshHost", "").trim(),
-    sshUser: readCompat<string>(cfg, legacy, "sshUser", "ubuntu").trim(),
-    sshPort: readCompat<number>(cfg, legacy, "sshPort", 22),
+    engine: finalEngine,
+    sshHost: active
+      ? active.sshHost.trim()
+      : readCompat<string>(cfg, legacy, "sshHost", "").trim(),
+    sshUser: active
+      ? active.sshUser.trim() || "ubuntu"
+      : readCompat<string>(cfg, legacy, "sshUser", "ubuntu").trim(),
+    sshPort: active
+      ? Number(active.sshPort) || 22
+      : readCompat<number>(cfg, legacy, "sshPort", 22),
     sshKeyPath: expandHomePath(
-      readCompat<string>(cfg, legacy, "sshKeyPath", "")
+      active ? active.sshKeyPath : readCompat<string>(cfg, legacy, "sshKeyPath", "")
     ),
-    sshProxy: readCompat<string>(cfg, legacy, "sshProxy", "auto").trim(),
+    sshProxy: active
+      ? active.sshProxy.trim() || "auto"
+      : readCompat<string>(cfg, legacy, "sshProxy", "auto").trim(),
     localPort: readCompat<number>(cfg, legacy, "localPort", 7676),
-    remotePort: readCompat<number>(cfg, legacy, "remotePort", 7676),
+    remotePort: active
+      ? Number(active.remotePort) || 7676
+      : readCompat<number>(cfg, legacy, "remotePort", 7676),
     devspacePath: expandHomePath(
       readCompat<string>(cfg, legacy, "devspacePath", "")
     ),
-    remoteClaudePath: readCompat<string>(
-      cfg,
-      legacy,
-      "remoteClaudePath",
-      "claude"
-    ).trim(),
+    remoteClaudePath: finalRemoteCli,
     permissionMode: resolvedMode,
-    model: readCompat<string>(cfg, legacy, "model", "").trim(),
+    model:
+      active && active.model !== undefined
+        ? active.model.trim()
+        : readCompat<string>(cfg, legacy, "model", "").trim(),
     effort: resolvedEffort,
     chatTheme: resolvedTheme,
     autoConnect: readCompat<boolean>(cfg, legacy, "autoConnect", true),
@@ -412,25 +451,78 @@ export function buildBaseSshArgs(
   return args;
 }
 
-/** 查找可用的本地 devspace 可执行文件路径 */
+/** 查找可用的本地 devspace 可执行文件路径（兼容 nvm、自定义 npm prefix、volta/fnm 等环境） */
 export function resolveDevspaceBinary(cfg: BridgeConfig): string {
-  if (cfg.devspacePath && fs.existsSync(cfg.devspacePath)) {
-    return cfg.devspacePath;
+  const configured = cfg.devspacePath ? expandHomePath(cfg.devspacePath) : "";
+  if (configured && fs.existsSync(configured)) {
+    return configured;
   }
 
-  // 自动扫描 nvm 安装目录，避免非交互环境 PATH 缺失 nvm 路径
-  const nvmDir = path.join(os.homedir(), ".nvm", "versions", "node");
-  if (fs.existsSync(nvmDir)) {
-    const versions = fs.readdirSync(nvmDir).sort().reverse();
-    for (const ver of versions) {
-      const candidate = path.join(nvmDir, ver, "bin", "devspace");
+  const isWin = process.platform === "win32";
+  const binName = isWin ? "devspace.cmd" : "devspace";
+  const home = os.homedir();
+
+  // 1. 优先扫描常见全局 bin 目录（覆盖 nvm / 自定义 npm-global / volta / fnm / homebrew / Windows npm）
+  const candidateDirs: string[] = [];
+  if (isWin) {
+    if (process.env.APPDATA) {
+      candidateDirs.push(path.join(process.env.APPDATA, "npm"));
+    }
+    candidateDirs.push(path.join(home, "AppData", "Roaming", "npm"));
+  } else {
+    const nvmDir = path.join(home, ".nvm", "versions", "node");
+    if (fs.existsSync(nvmDir)) {
+      try {
+        const versions = fs.readdirSync(nvmDir).sort().reverse();
+        for (const ver of versions) {
+          candidateDirs.push(path.join(nvmDir, ver, "bin"));
+        }
+      } catch {
+        // 忽略目录读取异常
+      }
+    }
+    candidateDirs.push(
+      path.join(home, ".npm-global", "bin"),
+      path.join(home, ".npm-packages", "bin"),
+      path.join(home, ".local", "bin"),
+      path.join(home, ".volta", "bin"),
+      path.join(home, ".asdf", "shims"),
+      path.join(home, ".fnm", "current", "bin"),
+      path.join(home, ".local", "share", "pnpm"),
+      "/usr/local/bin",
+      "/opt/homebrew/bin"
+    );
+  }
+
+  for (const dir of candidateDirs) {
+    const candidate = path.join(dir, binName);
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  // 2. 兜底查询 `npm prefix -g`，确保任意自定义 npm 全局目录都能命中
+  try {
+    const npmCmd = isWin ? "npm.cmd" : "npm";
+    const res = spawnSync(npmCmd, ["prefix", "-g"], {
+      encoding: "utf8",
+      timeout: 2500,
+      shell: isWin,
+    });
+    const prefix = (res.stdout ?? "").trim().split(/\r?\n/)[0]?.trim() || "";
+    if (res.status === 0 && prefix) {
+      const candidate = isWin
+        ? path.join(prefix, binName)
+        : path.join(prefix, "bin", binName);
       if (fs.existsSync(candidate)) {
         return candidate;
       }
     }
+  } catch {
+    // 忽略 npm 查询失败，回退默认命令名
   }
 
-  return "devspace";
+  return isWin ? "devspace.cmd" : "devspace";
 }
 
 /** POSIX shell 单引号安全转义 */

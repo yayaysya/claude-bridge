@@ -13,6 +13,9 @@
   let cachedActiveProfile = null;
   let cachedWizardTargetProfile = null;
   let cachedLocalMcps = [];
+  let serverSubView = "overview"; // "overview" | "detail"
+  let localEnvAutoToggled = false;
+  let pendingOpenDetailOnNextState = false;
   const localMcpTestResults = Object.create(null);
   const wizardStateByProfile = Object.create(null);
 
@@ -114,15 +117,35 @@
   }
 
   function collectWizardTargetForm() {
+    let sshProxy = "auto";
+    if (currentProxyMode === "off") {
+      sshProxy = "off";
+    } else if (currentProxyMode === "custom") {
+      sshProxy = (sshProxyCustom?.value || "").trim() || "auto";
+    }
+    const eng = $("wizTargetEngine") ? $("wizTargetEngine").value : "claude";
     return {
       name: $("wizTargetName").value.trim(),
-      engine: $("wizTargetEngine") ? $("wizTargetEngine").value : "claude",
+      engine: eng,
       remotePort: Number($("wizTargetRemotePort")?.value) || 7676,
       sshHost: $("wizTargetHost").value.trim(),
       sshPort: Number($("wizTargetPort").value) || 22,
       sshUser: $("wizTargetUser").value.trim() || "ubuntu",
       sshKeyPath: $("wizTargetKeyPath").value.trim(),
+      sshProxy,
+      remoteClaudePath:
+        ($("remoteClaudePath")?.value || "").trim() ||
+        (eng === "antigravity" ? "agy" : "claude"),
     };
+  }
+
+  function showServerSubView(view) {
+    serverSubView = view === "detail" ? "detail" : "overview";
+    const ov = $("serverOverviewView");
+    const dt = $("serverDetailView");
+    if (ov) ov.style.display = serverSubView === "overview" ? "flex" : "none";
+    if (dt) dt.style.display = serverSubView === "detail" ? "flex" : "none";
+    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
   function renderWizardTargetContext(targetProfile, activeProfile) {
@@ -131,18 +154,29 @@
     const targetDesc = targetProfile.name + (targetProfile.sshHost ? " (" + targetProfile.sshHost + ")" : "（未填 IP）");
     const activeDesc = activeProfile ? activeProfile.name : "主力服务器";
 
+    if ($("detailPageTitle")) {
+      $("detailPageTitle").textContent = targetProfile.sshHost
+        ? "编辑服务器：" + targetProfile.name
+        : "添加新服务器：" + targetProfile.name;
+    }
+    if ($("detailActiveTag")) {
+      $("detailActiveTag").textContent = isSameAsActive
+        ? "● 当前使用中"
+        : "未激活 · 独立配置";
+    }
+
     const banner = $("wizTargetBanner");
     if (banner) {
       if (isSameAsActive) {
         banner.className = "target-banner warn";
         banner.innerHTML =
-          "<strong>当前向导目标：" + escapeHtml(targetDesc) + "</strong>" +
-          "<span>提示：这正是聊天正在使用的服务器。如要配置新 VPS，请先点上方「+ 新增服务器档案」，绝不会影响此主机。</span>";
+          "<strong>当前状态：聊天侧边栏正在使用这台服务器</strong>" +
+          "<span>修改参数并保存后会同步到当前连接；如果要新增另一台服务器，请点左上角「← 返回服务器列表」后再点「+ 添加新服务器」。</span>";
       } else {
         banner.className = "target-banner safe";
         banner.innerHTML =
-          "<strong>当前向导目标：" + escapeHtml(targetDesc) + "</strong>" +
-          "<span>独立配置中 · 聊天侧边栏仍保持在「" + escapeHtml(activeDesc) + "」，互不干扰。</span>";
+          "<strong>当前状态：独立配置中（不影响正在使用的「" + escapeHtml(activeDesc) + "」）</strong>" +
+          "<span>你可以在这里放心改参数、装机和授权，全部准备好后再点「保存并切换使用」。</span>";
       }
     }
 
@@ -162,14 +196,20 @@
   const $ = (id) => document.getElementById(id);
 
   function switchTab(tabName) {
+    const normalized = tabName === "wizard" ? "server" : tabName;
     document.querySelectorAll(".tab-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.tab === tabName);
+      b.classList.toggle("active", b.dataset.tab === normalized);
     });
     document.querySelectorAll(".tab-pane").forEach((p) => {
-      p.classList.toggle("active", p.id === "tab-" + tabName);
+      p.classList.toggle("active", p.id === "tab-" + normalized);
     });
-    if (tabName === "wizard") {
+    if (normalized === "server") {
       vscode.postMessage({ type: "wizardRefreshLocal" });
+      if (tabName === "wizard") {
+        const localCard = $("localEnvCard");
+        if (localCard) localCard.open = true;
+        showServerSubView("overview");
+      }
     }
   }
 
@@ -529,7 +569,18 @@
 
   if ($("wizTargetEngine")) {
     $("wizTargetEngine").addEventListener("change", () => {
-      updateWizardEngineHints($("wizTargetEngine").value);
+      const eng = $("wizTargetEngine").value || "claude";
+      currentEngineMode = eng;
+      updateWizardEngineHints(eng);
+      const cliInput = $("remoteClaudePath");
+      if (cliInput) {
+        const cur = cliInput.value.trim();
+        if (eng === "antigravity" && (!cur || cur === "claude")) {
+          cliInput.value = "agy";
+        } else if (eng === "claude" && (!cur || cur === "agy")) {
+          cliInput.value = "claude";
+        }
+      }
     });
   }
 
@@ -542,28 +593,10 @@
     });
   }
 
-  function collectFormConfig() {
-    let sshProxy = "auto";
-    if (currentProxyMode === "off") {
-      sshProxy = "off";
-    } else if (currentProxyMode === "custom") {
-      sshProxy = sshProxyCustom.value.trim() || "auto";
-    }
-
+  function collectGlobalConfig() {
     return {
-      profileName: $("profileName").value.trim(),
-      engine: currentEngineMode,
-      sshHost: $("sshHost").value.trim(),
-      sshUser: $("sshUser").value.trim() || "ubuntu",
-      sshPort: Number($("sshPort").value) || 22,
-      sshKeyPath: $("sshKeyPath").value.trim(),
-      sshProxy,
-      localPort: Number($("localPort").value) || 7676,
-      remotePort: Number($("remotePort").value) || 7676,
-      devspacePath: $("devspacePath").value.trim(),
-      remoteClaudePath:
-        $("remoteClaudePath").value.trim() ||
-        (currentEngineMode === "antigravity" ? "agy" : "claude"),
+      localPort: Number($("localPort")?.value) || 7676,
+      devspacePath: ($("devspacePath")?.value || "").trim(),
       permissionMode: $("permissionMode").value,
       model: $("model").value.trim(),
       effort: $("effort").value,
@@ -578,147 +611,216 @@
   }
 
   $("saveBtn").addEventListener("click", () => {
-    vscode.postMessage({ type: "save", config: collectFormConfig(), reconnect: false });
+    if (serverSubView === "detail") {
+      vscode.postMessage({
+        type: "saveWizardTarget",
+        target: collectWizardTargetForm(),
+        makeActive: false,
+        reconnect: false,
+      });
+    }
+    vscode.postMessage({ type: "save", config: collectGlobalConfig(), reconnect: false });
   });
 
   $("saveReconnectBtn").addEventListener("click", () => {
-    vscode.postMessage({ type: "save", config: collectFormConfig(), reconnect: true });
-  });
-
-  $("deleteProfileBtn").addEventListener("click", () => {
-    if (totalProfiles <= 1) {
-      showToast(false, "至少需要保留 1 个服务器档案。");
+    if (serverSubView === "detail") {
+      vscode.postMessage({
+        type: "saveWizardTarget",
+        target: collectWizardTargetForm(),
+        makeActive: true,
+        reconnect: true,
+      });
       return;
     }
-    vscode.postMessage({ type: "deleteProfile", profileId: activeProfileId });
+    vscode.postMessage({ type: "save", config: collectGlobalConfig(), reconnect: true });
   });
 
-  if ($("exportProfileBtn")) {
-    $("exportProfileBtn").addEventListener("click", () => {
+  if ($("backToServersBtn")) {
+    $("backToServersBtn").addEventListener("click", () => {
+      snapshotWizardDomToStore(wizardTargetProfileId);
+      showServerSubView("overview");
+    });
+  }
+
+  if ($("detailSaveUseBtn")) {
+    $("detailSaveUseBtn").addEventListener("click", () => {
       vscode.postMessage({
-        type: "exportProfile",
-        source: "server",
-        config: collectFormConfig(),
+        type: "saveWizardTarget",
+        target: collectWizardTargetForm(),
+        makeActive: true,
+        reconnect: true,
       });
     });
+  }
+
+  if ($("deleteProfileBtn")) {
+    $("deleteProfileBtn").addEventListener("click", () => {
+      if (totalProfiles <= 1) {
+        showToast(false, "至少需要保留 1 个服务器档案。");
+        return;
+      }
+      vscode.postMessage({ type: "deleteProfile", profileId: wizardTargetProfileId });
+      showServerSubView("overview");
+    });
+  }
+
+  if ($("detailExportBtn")) {
+    $("detailExportBtn").addEventListener("click", () => {
+      const f = collectWizardTargetForm();
+      vscode.postMessage({
+        type: "exportProfile",
+        source: "wizard",
+        profileId: wizardTargetProfileId,
+        config: {
+          profileName: f.name,
+          engine: f.engine,
+          sshHost: f.sshHost,
+          sshUser: f.sshUser,
+          sshPort: f.sshPort,
+          sshKeyPath: f.sshKeyPath,
+          sshProxy: f.sshProxy,
+          remotePort: f.remotePort,
+          remoteClaudePath: f.remoteClaudePath,
+        },
+      });
+    });
+  }
+
+  function triggerAddNewServer() {
+    snapshotWizardDomToStore(wizardTargetProfileId);
+    pendingOpenDetailOnNextState = true;
+    vscode.postMessage({ type: "createWizardProfile" });
+  }
+
+  function triggerImportProfile() {
+    vscode.postMessage({ type: "importProfile", source: "server" });
   }
 
   if ($("importProfileBtn")) {
-    $("importProfileBtn").addEventListener("click", () => {
-      vscode.postMessage({ type: "importProfile", source: "server" });
-    });
+    $("importProfileBtn").addEventListener("click", triggerImportProfile);
+  }
+  if ($("guideImportBtn")) {
+    $("guideImportBtn").addEventListener("click", triggerImportProfile);
+  }
+  if ($("addServerBtn")) {
+    $("addServerBtn").addEventListener("click", triggerAddNewServer);
+  }
+  if ($("guideAddBtn")) {
+    $("guideAddBtn").addEventListener("click", triggerAddNewServer);
   }
 
-  if ($("wizExportProfileBtn")) {
-    $("wizExportProfileBtn").addEventListener("click", () => {
-      vscode.postMessage({ type: "exportProfile", source: "wizard" });
-    });
+  function formatProxyShort(raw) {
+    const v = String(raw || "auto").trim().toLowerCase();
+    if (!v || v === "auto") return "代理: 自动";
+    if (v === "off" || v === "none" || v === "direct") return "直连";
+    return "代理: " + raw;
   }
 
-  if ($("wizImportProfileBtn")) {
-    $("wizImportProfileBtn").addEventListener("click", () => {
-      vscode.postMessage({ type: "importProfile", source: "wizard" });
-    });
-  }
-
-  function renderProfileBars(profiles, activeId, wizTargetId) {
+  function renderServerCardsList(profiles, activeId) {
     totalProfiles = (profiles || []).length;
     activeProfileId = activeId || "default";
-    const nextWizId = wizTargetId || activeProfileId;
-    $("deleteProfileBtn").disabled = totalProfiles <= 1;
-
-    // 常规设置页：用于切换「聊天正在使用的服务器」
-    const generalBar = $("profileBar");
-    if (generalBar) {
-      generalBar.innerHTML =
-        (profiles || [])
-          .map((p) => {
-            const isAct = p.id === activeProfileId;
-            const engTag = p.engine === "antigravity" ? "AGY" : "Claude";
-            const portTag = p.remotePort && Number(p.remotePort) !== 7676 ? ":" + p.remotePort : "";
-            const hostSub = p.sshHost
-              ? '<span class="profile-chip-host">' + escapeHtml(engTag + " · " + p.sshHost + portTag) + "</span>"
-              : '<span class="profile-chip-host">' + escapeHtml(engTag + " · 未配置") + "</span>";
-            return (
-              '<button type="button" class="profile-chip ' + (isAct ? "active" : "") + '" data-select-profile="' + escapeHtml(p.id) + '">' +
-              "<span>" + (isAct ? "● " : "") + escapeHtml(p.name) + "</span>" +
-              hostSub +
-              "</button>"
-            );
-          })
-          .join("") +
-        '<button type="button" class="profile-chip add" data-add-profile="general">+ 新增服务器档案</button>';
-
-      generalBar.querySelectorAll("[data-select-profile]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const pid = btn.dataset.selectProfile;
-          if (pid && pid !== activeProfileId) {
-            vscode.postMessage({
-              type: "selectProfile",
-              profileId: pid,
-              reconnect: true,
-            });
-          }
-        });
-      });
-      generalBar.querySelectorAll("[data-add-profile]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          vscode.postMessage({ type: "createProfile" });
-        });
-      });
+    if ($("deleteProfileBtn")) {
+      $("deleteProfileBtn").disabled = totalProfiles <= 1;
     }
 
-    // 向导页：只切换「向导操作目标」，不影响聊天主力机，且标出哪台正在聊天中
-    const wizBar = $("wizProfileBar");
-    if (wizBar) {
-      wizBar.innerHTML =
-        (profiles || [])
-          .map((p) => {
-            const isTarget = p.id === nextWizId;
-            const isChatActive = p.id === activeProfileId;
-            const engTag = p.engine === "antigravity" ? "AGY" : "Claude";
-            const portTag = p.remotePort && Number(p.remotePort) !== 7676 ? ":" + p.remotePort : "";
-            const hostSub = p.sshHost
-              ? '<span class="profile-chip-host">' + escapeHtml(engTag + " · " + p.sshHost + portTag) + "</span>"
-              : '<span class="profile-chip-host">' + escapeHtml(engTag + " · 未配置") + "</span>";
-            const chatBadge = isChatActive
-              ? '<span class="profile-chip-badge">聊天中</span>'
-              : "";
-            return (
-              '<button type="button" class="profile-chip ' + (isTarget ? "active" : "") + '" data-wiz-target="' + escapeHtml(p.id) + '">' +
-              "<span>" + (isTarget ? "● " : "") + escapeHtml(p.name) + "</span>" +
-              hostSub +
-              chatBadge +
-              "</button>"
-            );
-          })
-          .join("") +
-        '<button type="button" class="profile-chip add" data-add-profile="wizard">+ 新增服务器档案</button>';
-
-      wizBar.querySelectorAll("[data-wiz-target]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const pid = btn.dataset.wizTarget;
-          if (pid && pid !== wizardTargetProfileId) {
-            snapshotWizardDomToStore(wizardTargetProfileId);
-            vscode.postMessage({
-              type: "selectWizardTarget",
-              profileId: pid,
-            });
-          }
-        });
-      });
-      wizBar.querySelectorAll("[data-add-profile]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          snapshotWizardDomToStore(wizardTargetProfileId);
-          vscode.postMessage({ type: "createWizardProfile" });
-        });
-      });
+    const listEl = $("serverCardsList");
+    const guideEl = $("serverEmptyGuide");
+    const hasConfigured = (profiles || []).some((p) => Boolean((p.sshHost || "").trim()));
+    if (guideEl) {
+      guideEl.style.display = hasConfigured ? "none" : "grid";
     }
+    if (!listEl) return;
+
+    listEl.innerHTML = (profiles || [])
+      .map((p) => {
+        const isAct = p.id === activeProfileId;
+        const isAgy = p.engine === "antigravity";
+        const engLabel = isAgy ? "Antigravity (agy)" : "Claude Code";
+        const hasHost = Boolean((p.sshHost || "").trim());
+        const metaLine = hasHost
+          ? escapeHtml(
+              (p.sshUser || "ubuntu") +
+                "@" +
+                p.sshHost +
+                ":" +
+                (p.sshPort || 22) +
+                " · 隧道 :" +
+                (p.remotePort || 7676) +
+                " · " +
+                formatProxyShort(p.sshProxy)
+            )
+          : "尚未填写服务器地址 — 点击右侧「编辑与装机」完成配置";
+
+        const useBtnHtml =
+          !isAct && hasHost
+            ? '<button type="button" class="btn primary small" data-use-profile="' + escapeHtml(p.id) + '">切换使用</button>'
+            : "";
+        const exportBtnHtml = hasHost
+          ? '<button type="button" class="btn secondary small" data-export-profile="' + escapeHtml(p.id) + '" title="加密导出为 .ddn 分享包发给同事">导出分享包</button>'
+          : "";
+        const delDisabled = totalProfiles <= 1 ? " disabled" : "";
+
+        return (
+          '<div class="server-card ' + (isAct ? "active" : "") + '">' +
+          '<div class="server-card-main">' +
+          '<div class="server-card-title-row">' +
+          '<span class="server-card-name">' + escapeHtml(p.name || "未命名服务器") + "</span>" +
+          (isAct ? '<span class="server-active-pill">● 当前使用中</span>' : "") +
+          '<span class="server-engine-pill ' + (isAgy ? "agy" : "claude") + '">' + escapeHtml(engLabel) + "</span>" +
+          "</div>" +
+          '<div class="server-card-meta">' + metaLine + "</div>" +
+          "</div>" +
+          '<div class="server-card-actions">' +
+          useBtnHtml +
+          '<button type="button" class="btn secondary small" data-edit-profile="' + escapeHtml(p.id) + '">编辑与装机</button>' +
+          exportBtnHtml +
+          '<button type="button" class="btn secondary small" data-delete-profile="' + escapeHtml(p.id) + '"' + delDisabled + ">删除</button>" +
+          "</div>" +
+          "</div>"
+        );
+      })
+      .join("");
+
+    listEl.querySelectorAll("[data-use-profile]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.dataset.useProfile;
+        if (pid) {
+          vscode.postMessage({ type: "selectProfile", profileId: pid, reconnect: true });
+        }
+      });
+    });
+
+    listEl.querySelectorAll("[data-edit-profile]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.dataset.editProfile;
+        if (!pid) return;
+        snapshotWizardDomToStore(wizardTargetProfileId);
+        if (testResultBox) {
+          testResultBox.className = "test-result";
+          testResultBox.textContent = "";
+        }
+        vscode.postMessage({ type: "selectWizardTarget", profileId: pid });
+        showServerSubView("detail");
+      });
+    });
+
+    listEl.querySelectorAll("[data-export-profile]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.dataset.exportProfile;
+        if (pid) {
+          vscode.postMessage({ type: "exportProfile", source: "server", profileId: pid });
+        }
+      });
+    });
+
+    listEl.querySelectorAll("[data-delete-profile]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.dataset.deleteProfile;
+        if (!pid || totalProfiles <= 1) return;
+        vscode.postMessage({ type: "deleteProfile", profileId: pid });
+      });
+    });
   }
-
-  $("pickKeyBtn").addEventListener("click", () => {
-    vscode.postMessage({ type: "pickKeyFile" });
-  });
 
   $("addRulePathBtn").addEventListener("click", () => {
     vscode.postMessage({ type: "pickRuleFile" });
@@ -855,8 +957,9 @@
   $("testConnBtn").addEventListener("click", () => {
     testConnBtn.disabled = true;
     testResultBox.className = "test-result";
-    testResultBox.textContent = "正在测试 SSH 连通性与远程 Claude 状态...";
-    vscode.postMessage({ type: "testConnection", config: collectFormConfig() });
+    testResultBox.textContent = "正在测试 SSH 连通性与远程 CLI 状态...";
+    const targetForm = collectWizardTargetForm();
+    vscode.postMessage({ type: "testConnection", config: targetForm });
   });
 
   $("openLogBtn").addEventListener("click", () => {
@@ -1011,6 +1114,32 @@
     } else {
       pwRow.style.display = "none";
     }
+
+    // 更新顶部「本机环境（DevSpace）」摘要条：已就绪自动折叠为一行绿灯，未就绪自动展开引导
+    const localReady = Boolean(st.nodeOk && st.devspaceInstalled && st.configExists);
+    const dotEl = $("localEnvDot");
+    const descEl = $("localEnvSummaryDesc");
+    const cardEl = $("localEnvCard");
+    if (dotEl) {
+      dotEl.className = "dot " + (localReady ? "connected" : "connecting");
+    }
+    if (descEl) {
+      descEl.textContent = localReady
+        ? "已就绪 · DevSpace v" +
+          (st.devspaceVersion || "?") +
+          " · 授权 " +
+          st.allowedRoots.length +
+          " 个目录 · OAuth " +
+          st.oauthDays +
+          " 天"
+        : !st.nodeOk
+          ? "需要 Node.js 22~26（当前：" + st.nodeVersion + "），请先安装 Node.js 24 LTS"
+          : "尚未安装或初始化 DevSpace，首次使用请先点下方「一键安装并初始化」";
+    }
+    if (cardEl && !localEnvAutoToggled) {
+      localEnvAutoToggled = true;
+      cardEl.open = !localReady;
+    }
   }
 
   function renderDesktopState(ds) {
@@ -1057,10 +1186,15 @@
       }
       wizardTargetProfileId = nextWizId;
 
-      renderProfileBars(p.profiles || [], actProf && actProf.id, nextWizId);
+      renderServerCardsList(p.profiles || [], actProf && actProf.id);
       renderWizardTargetContext(wizProf, actProf);
 
-      // 仅当向导目标切换或后端数据更新时同步向导目标字段，避免打断用户输入
+      if (pendingOpenDetailOnNextState && wizProf) {
+        pendingOpenDetailOnNextState = false;
+        showServerSubView("detail");
+      }
+
+      // 仅当目标切换或后端数据更新时同步子页表单字段，避免打断用户输入
       if (wizProf) {
         const targetKey = JSON.stringify([
           wizProf.id,
@@ -1071,6 +1205,8 @@
           wizProf.sshPort,
           wizProf.sshUser,
           wizProf.sshKeyPath,
+          wizProf.sshProxy || "auto",
+          wizProf.remoteClaudePath || "",
         ]);
         if (switchedWizTarget || targetKey !== lastSyncedWizardTargetKey) {
           lastSyncedWizardTargetKey = targetKey;
@@ -1078,6 +1214,7 @@
           if ($("wizTargetEngine")) {
             $("wizTargetEngine").value = wizProf.engine || "claude";
           }
+          currentEngineMode = wizProf.engine || "claude";
           if ($("wizTargetRemotePort")) {
             $("wizTargetRemotePort").value = wizProf.remotePort || 7676;
           }
@@ -1085,7 +1222,21 @@
           $("wizTargetPort").value = wizProf.sshPort || 22;
           $("wizTargetUser").value = wizProf.sshUser || "ubuntu";
           $("wizTargetKeyPath").value = wizProf.sshKeyPath || "";
-          updateWizardEngineHints(wizProf.engine || "claude");
+          if ($("remoteClaudePath")) {
+            $("remoteClaudePath").value =
+              wizProf.remoteClaudePath || (currentEngineMode === "antigravity" ? "agy" : "claude");
+          }
+          const proxyRaw = (wizProf.sshProxy || "auto").trim();
+          const lower = proxyRaw.toLowerCase();
+          if (lower === "auto" || !proxyRaw) {
+            setProxyMode("auto");
+          } else if (lower === "off" || lower === "none" || lower === "direct") {
+            setProxyMode("off");
+          } else {
+            setProxyMode("custom", proxyRaw);
+          }
+
+          updateWizardEngineHints(currentEngineMode);
           const st = getWizardStore(wizProf.id);
           if (wizProf.sshHost && !st.pwHost) {
             st.pwHost = wizProf.sshHost;
@@ -1097,17 +1248,8 @@
         }
       }
 
-      $("profileName").value = (actProf && actProf.name) || "主力服务器";
-      setEngineMode((actProf && actProf.engine) || cfg.engine || "claude");
-      $("sshHost").value = cfg.sshHost || "";
-      $("sshUser").value = cfg.sshUser || "ubuntu";
-      $("sshPort").value = cfg.sshPort || 22;
-      $("sshKeyPath").value = cfg.sshKeyPath || "";
-      $("localPort").value = cfg.localPort || 7676;
-      $("remotePort").value = cfg.remotePort || 7676;
-      $("devspacePath").value = cfg.devspacePath || "";
-      $("remoteClaudePath").value =
-        cfg.remoteClaudePath || (currentEngineMode === "antigravity" ? "agy" : "claude");
+      if ($("localPort")) $("localPort").value = cfg.localPort || 7676;
+      if ($("devspacePath")) $("devspacePath").value = cfg.devspacePath || "";
       $("permissionMode").value = cfg.permissionMode || "bypassPermissions";
       $("model").value = cfg.model || "";
       $("effort").value = cfg.effort || "";
@@ -1123,16 +1265,6 @@
       document.querySelectorAll("[data-settings-theme]").forEach((b) => {
         b.classList.toggle("active", b.dataset.settingsTheme === activeTheme);
       });
-
-      const proxyRaw = (cfg.sshProxy || "auto").trim();
-      const lower = proxyRaw.toLowerCase();
-      if (lower === "auto" || !proxyRaw) {
-        setProxyMode("auto");
-      } else if (lower === "off" || lower === "none" || lower === "direct") {
-        setProxyMode("off");
-      } else {
-        setProxyMode("custom", proxyRaw);
-      }
 
       rulePaths = Array.isArray(cfg.localClaudeMdPaths) && cfg.localClaudeMdPaths.length > 0
         ? [...cfg.localClaudeMdPaths]
@@ -1256,7 +1388,9 @@
     }
 
     if (msg.type === "pickedKeyFile") {
-      $("sshKeyPath").value = msg.path || "";
+      if ($("wizTargetKeyPath")) {
+        $("wizTargetKeyPath").value = msg.path || "";
+      }
       return;
     }
 
@@ -1279,11 +1413,11 @@
       const busy = Boolean(msg.busy);
       if ($("importProfileBtn")) {
         $("importProfileBtn").disabled = busy;
-        $("importProfileBtn").textContent = busy ? "导入验证中..." : "导入新配置";
+        $("importProfileBtn").textContent = busy ? "导入验证中..." : "导入新配置 (.ddn)";
       }
-      if ($("wizImportProfileBtn")) {
-        $("wizImportProfileBtn").disabled = busy;
-        $("wizImportProfileBtn").textContent = busy ? "导入验证中..." : "导入新配置";
+      if ($("guideImportBtn")) {
+        $("guideImportBtn").disabled = busy;
+        $("guideImportBtn").textContent = busy ? "导入验证中..." : "导入新配置 (.ddn)";
       }
       if (busy && msg.message && testResultBox) {
         testResultBox.className = "test-result";

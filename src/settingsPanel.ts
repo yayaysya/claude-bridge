@@ -192,11 +192,14 @@ export class SettingsPanel {
   }
 
   private async saveWizardTargetPatch(
-    raw: Record<string, unknown> | undefined
+    raw: Record<string, unknown> | undefined,
+    makeActive = false
   ): Promise<ServerProfile> {
     const target = this.getWizardTargetProfile();
     if (!raw) {
-      return target;
+      return makeActive
+        ? (await this.profiles.switchProfile(target.id)) ?? target
+        : target;
     }
     const patch: Partial<ServerProfile> & { id: string } = { id: target.id };
     if (typeof raw.name === "string" && raw.name.trim()) {
@@ -220,7 +223,13 @@ export class SettingsPanel {
     if (typeof raw.sshKeyPath === "string") {
       patch.sshKeyPath = raw.sshKeyPath.trim();
     }
-    return this.profiles.saveProfile(patch, false);
+    if (typeof raw.sshProxy === "string" && raw.sshProxy.trim()) {
+      patch.sshProxy = raw.sshProxy.trim();
+    }
+    if (typeof raw.remoteClaudePath === "string") {
+      patch.remoteClaudePath = raw.remoteClaudePath.trim();
+    }
+    return this.profiles.saveProfile(patch, makeActive);
   }
 
   public syncState(focusSection?: string, activeTab?: SettingsTabId): void {
@@ -363,15 +372,31 @@ export class SettingsPanel {
       }
 
       case "saveWizardTarget": {
+        const makeActive = Boolean(msg.makeActive);
+        const reconnect = Boolean(msg.reconnect);
         const saved = await this.saveWizardTargetPatch(
-          msg.target as Record<string, unknown> | undefined
+          msg.target as Record<string, unknown> | undefined,
+          makeActive
         );
         this.syncState();
-        void this.panel.webview.postMessage({
-          type: "toast",
-          ok: true,
-          message: `已保存向导目标「${saved.name}」的连接参数。`,
-        });
+        if (makeActive && reconnect && saved.sshHost && saved.sshKeyPath) {
+          const ok = await this.bridge.connect(true);
+          void this.panel.webview.postMessage({
+            type: "toast",
+            ok,
+            message: ok
+              ? `已保存并切换到「${saved.name}」，隧道连接成功！`
+              : `已保存并切换到「${saved.name}」，但连接失败：${this.bridge.getState().detail}`,
+          });
+        } else {
+          void this.panel.webview.postMessage({
+            type: "toast",
+            ok: true,
+            message: makeActive
+              ? `已保存并切换当前服务器为「${saved.name}」。`
+              : `已保存服务器「${saved.name}」的连接参数。`,
+          });
+        }
         break;
       }
 
@@ -738,8 +763,9 @@ export class SettingsPanel {
 
       case "exportProfile": {
         const source = String(msg.source ?? "server");
+        const profileId = typeof msg.profileId === "string" ? msg.profileId : undefined;
         const form = (msg.config as (Partial<BridgeConfig> & { profileName?: string }) | undefined) ?? undefined;
-        await this.handleExportProfile(source, form);
+        await this.handleExportProfile(source, form, profileId);
         break;
       }
 
@@ -1156,50 +1182,72 @@ export class SettingsPanel {
     raw: Partial<BridgeConfig> & { profileName?: string },
     reconnect: boolean
   ): Promise<void> {
-    const engine = normalizeEngineType(raw.engine);
-    const cliPath = resolveRemoteCliPath({
-      engine,
-      remoteClaudePath: String(raw.remoteClaudePath ?? "").trim(),
-    });
+    const current = getBridgeConfig();
+    const hasServerFields = raw.sshHost !== undefined;
     const patch: Partial<BridgeConfig> = {
-      engine,
-      sshHost: String(raw.sshHost ?? "").trim(),
-      sshUser: String(raw.sshUser ?? "ubuntu").trim() || "ubuntu",
-      sshPort: Number(raw.sshPort) || 22,
-      sshKeyPath: String(raw.sshKeyPath ?? "").trim(),
-      sshProxy: String(raw.sshProxy ?? "auto").trim() || "auto",
-      localPort: Number(raw.localPort) || 7676,
-      remotePort: Number(raw.remotePort) || 7676,
-      devspacePath: String(raw.devspacePath ?? "").trim(),
-      remoteClaudePath: cliPath,
-      permissionMode: (raw.permissionMode ?? "bypassPermissions") as PermissionMode,
-      model: String(raw.model ?? "").trim(),
-      effort: (raw.effort ?? "") as EffortLevel,
-      autoConnect: Boolean(raw.autoConnect),
-      autoReconnect: Boolean(raw.autoReconnect),
-      keepRunningOnClose: Boolean(raw.keepRunningOnClose),
-      autoAttachWorkspaceContext: Boolean(raw.autoAttachWorkspaceContext),
-      syncLocalRules: Boolean(raw.syncLocalRules),
+      localPort: Number(raw.localPort) || current.localPort || 7676,
+      devspacePath:
+        raw.devspacePath !== undefined
+          ? String(raw.devspacePath).trim()
+          : current.devspacePath,
+      permissionMode: (raw.permissionMode ?? current.permissionMode ?? "bypassPermissions") as PermissionMode,
+      model:
+        raw.model !== undefined ? String(raw.model).trim() : current.model,
+      effort: (raw.effort ?? current.effort ?? "") as EffortLevel,
+      autoConnect:
+        raw.autoConnect !== undefined ? Boolean(raw.autoConnect) : current.autoConnect,
+      autoReconnect:
+        raw.autoReconnect !== undefined ? Boolean(raw.autoReconnect) : current.autoReconnect,
+      keepRunningOnClose:
+        raw.keepRunningOnClose !== undefined
+          ? Boolean(raw.keepRunningOnClose)
+          : current.keepRunningOnClose,
+      autoAttachWorkspaceContext:
+        raw.autoAttachWorkspaceContext !== undefined
+          ? Boolean(raw.autoAttachWorkspaceContext)
+          : current.autoAttachWorkspaceContext,
+      syncLocalRules:
+        raw.syncLocalRules !== undefined ? Boolean(raw.syncLocalRules) : current.syncLocalRules,
       syncLocalSkills:
-        raw.syncLocalSkills !== undefined ? Boolean(raw.syncLocalSkills) : true,
+        raw.syncLocalSkills !== undefined ? Boolean(raw.syncLocalSkills) : current.syncLocalSkills,
       localClaudeMdPaths: Array.isArray(raw.localClaudeMdPaths)
         ? raw.localClaudeMdPaths.map((s) => String(s).trim()).filter(Boolean)
-        : ["~/.claude/CLAUDE.md"],
+        : current.localClaudeMdPaths,
     };
 
+    if (hasServerFields) {
+      const engine = normalizeEngineType(raw.engine ?? current.engine);
+      const cliPath = resolveRemoteCliPath({
+        engine,
+        remoteClaudePath: String(raw.remoteClaudePath ?? "").trim(),
+      });
+      patch.engine = engine;
+      patch.sshHost = String(raw.sshHost ?? "").trim();
+      patch.sshUser = String(raw.sshUser ?? "ubuntu").trim() || "ubuntu";
+      patch.sshPort = Number(raw.sshPort) || 22;
+      patch.sshKeyPath = String(raw.sshKeyPath ?? "").trim();
+      patch.sshProxy = String(raw.sshProxy ?? "auto").trim() || "auto";
+      patch.remotePort = Number(raw.remotePort) || 7676;
+      patch.remoteClaudePath = cliPath;
+    }
+
     await updateBridgeConfigValues(patch);
-    await this.profiles.saveProfile({
-      name: raw.profileName,
-      engine,
-      sshHost: patch.sshHost,
-      sshUser: patch.sshUser,
-      sshPort: patch.sshPort,
-      sshKeyPath: patch.sshKeyPath,
-      sshProxy: patch.sshProxy,
-      remotePort: patch.remotePort,
-      remoteClaudePath: patch.remoteClaudePath,
-      model: patch.model,
-    });
+    if (hasServerFields) {
+      await this.profiles.saveProfile({
+        name: raw.profileName,
+        engine: patch.engine,
+        sshHost: patch.sshHost,
+        sshUser: patch.sshUser,
+        sshPort: patch.sshPort,
+        sshKeyPath: patch.sshKeyPath,
+        sshProxy: patch.sshProxy,
+        remotePort: patch.remotePort,
+        remoteClaudePath: patch.remoteClaudePath,
+        model: patch.model,
+      });
+    } else if (raw.model !== undefined) {
+      await this.profiles.saveProfile({ model: patch.model });
+    }
     this.syncState();
 
     if (reconnect) {
@@ -1313,15 +1361,17 @@ export class SettingsPanel {
     return { ok: true, summary };
   }
 
-  /** 将当前服务器档案连同 SSH 私钥加密导出为单个 .ddn 分享包 */
+  /** 将指定服务器档案连同 SSH 私钥加密导出为单个 .ddn 分享包 */
   private async handleExportProfile(
     source: string,
-    form?: Partial<BridgeConfig> & { profileName?: string }
+    form?: Partial<BridgeConfig> & { profileName?: string },
+    profileId?: string
   ): Promise<void> {
     const baseProfile =
-      source === "wizard"
+      (profileId ? this.profiles.getProfileById(profileId) : undefined) ??
+      (source === "wizard"
         ? this.getWizardTargetProfile()
-        : this.profiles.getActiveProfile();
+        : this.profiles.getActiveProfile());
 
     const engine = normalizeEngineType(form?.engine ?? baseProfile.engine);
     const target: ServerProfile = {
@@ -1612,121 +1662,330 @@ export class SettingsPanel {
       <button type="button" class="tab-btn active" data-tab="server">服务器与连接</button>
       <button type="button" class="tab-btn" data-tab="knowledge">规则、Skill 与 MCP</button>
       <button type="button" class="tab-btn" data-tab="preferences">外观与对话习惯</button>
-      <button type="button" class="tab-btn" data-tab="wizard">新机配置向导</button>
     </nav>
 
-    <!-- Tab 1：服务器与连接 -->
+    <!-- Tab 1：服务器与连接（主视图：本机环境 + 服务器列表；子页：新增/编辑服务器与一键装机授权） -->
     <div id="tab-server" class="tab-pane active">
-    <section class="card" id="section-server">
-      <div class="card-head with-actions">
-        <div>
-          <h2>远程服务器与隧道（支持多 VPS 切换）</h2>
-          <p class="card-desc">可维护多台 VPS / 多个账号，支持一键加密导出给同事导入并自动验证。</p>
-        </div>
-        <div class="card-head-actions">
-          <button id="exportProfileBtn" class="btn secondary small" type="button" title="将当前服务器参数与 SSH 私钥加密导出为 .ddn 文件发给同事">导出分享包</button>
-          <button id="importProfileBtn" class="btn primary small" type="button" title="导入同事分享的 .ddn 加密配置并自动验证连接">导入新配置</button>
-        </div>
+      <!-- 1A. 主视图 -->
+      <div id="serverOverviewView" class="subview-stack">
+        <!-- 本机 DevSpace 环境卡片（未就绪自动展开，就绪后自动折叠为一行绿灯状态条） -->
+        <details id="localEnvCard" class="card local-env-card" open>
+          <summary class="local-env-summary">
+            <div class="local-env-summary-left">
+              <span id="localEnvDot" class="dot"></span>
+              <div>
+                <div class="local-env-title" id="localEnvSummaryTitle">本机环境（DevSpace）</div>
+                <div class="local-env-desc" id="localEnvSummaryDesc">正在检测本机 Node 与 DevSpace 状态...</div>
+              </div>
+            </div>
+            <div class="local-env-summary-right">
+              <span class="summary-hint" id="localEnvToggleHint">展开 / 收起</span>
+            </div>
+          </summary>
+          <div class="local-env-body">
+            <p class="card-desc" style="margin-top:0;">所有远程服务器共用本机 DevSpace（仅需初始化一次）：自动检查 Node、安装 DevSpace、授权代码目录并设置 365 天免重输密码。</p>
+            <div id="wizLocalChecklist" class="checklist"></div>
+            <div class="field">
+              <label for="wizProjectRoot">授权给 DevSpace 的本地项目根目录</label>
+              <div class="input-with-btn">
+                <input id="wizProjectRoot" type="text" placeholder="例如 /home/you/project 或 D:\projects" />
+                <button id="wizPickRootBtn" class="btn secondary small" type="button">选择文件夹</button>
+                <button id="wizSetupLocalBtn" class="btn primary small" type="button">一键安装并初始化</button>
+              </div>
+            </div>
+            <div id="wizPasswordRow" class="password-box" style="display:none;">
+              <span class="pw-label">DevSpace Owner Password：</span>
+              <code id="wizOwnerPw" class="pw-val">••••••••</code>
+              <button id="wizTogglePwBtn" class="btn secondary small" type="button">显示</button>
+              <button id="wizCopyPwBtn" class="btn secondary small" type="button">复制密码</button>
+            </div>
+            <pre id="wizLocalLog" class="wizard-log"></pre>
+          </div>
+        </details>
+
+        <!-- 远程服务器卡片列表 -->
+        <section class="card" id="section-server">
+          <div class="card-head with-actions">
+            <div>
+              <h2>远程服务器列表</h2>
+              <p class="card-desc">管理你的 VPS 档案：点击「编辑与装机」进入子页配置参数、装机或登录授权；支持一键导出 <code>.ddn</code> 分享给同事。</p>
+            </div>
+            <div class="card-head-actions">
+              <button id="importProfileBtn" class="btn secondary small" type="button" title="导入同事分享的 .ddn 加密配置并自动验证连接">导入新配置 (.ddn)</button>
+              <button id="addServerBtn" class="btn primary small" type="button" title="新增一台远程 VPS 服务器并进入配置子页">+ 添加新服务器</button>
+            </div>
+          </div>
+
+          <!-- 尚未配置任何服务器时的双路线新手引导 -->
+          <div id="serverEmptyGuide" class="onboarding-grid" style="display:none;">
+            <div class="onboarding-card">
+              <div class="onboarding-title">同事分享给我的配置</div>
+              <div class="onboarding-desc">收到同事发来的 <code>.ddn</code> 加密文件和口令？点下方一键导入，自动写入私钥并验证连通。</div>
+              <button type="button" class="btn primary small" id="guideImportBtn">导入新配置 (.ddn)</button>
+            </div>
+            <div class="onboarding-card">
+              <div class="onboarding-title">我自己买的新 VPS</div>
+              <div class="onboarding-desc">从零配置一台新服务器：支持密码一键生成免密私钥、自动装机和网页登录授权。</div>
+              <button type="button" class="btn secondary small" id="guideAddBtn">+ 添加新服务器</button>
+            </div>
+          </div>
+
+          <div id="serverCardsList" class="server-cards-list"></div>
+        </section>
+
+        <!-- 本机高级设置与诊断 -->
+        <details class="card advanced-card">
+          <summary class="advanced-summary">
+            <span>本机高级路径、端口与诊断日志</span>
+            <span class="summary-hint">通常保持默认即可</span>
+          </summary>
+          <div class="advanced-body">
+            <div class="grid-2">
+              <div class="field">
+                <label for="localPort">本地 DevSpace 端口</label>
+                <input id="localPort" type="number" min="1" max="65535" />
+              </div>
+              <div class="field">
+                <label for="devspacePath">本地 devspace 路径（留空自动查找）</label>
+                <input id="devspacePath" type="text" placeholder="留空自动搜索 PATH、nvm 与 npm prefix" />
+              </div>
+            </div>
+            <div class="inline-actions" style="margin-top: 8px;">
+              <button id="openLogBtn" class="btn secondary small" type="button">打开诊断日志 (bridge.log)</button>
+              <button id="openRawSettingsBtn" class="btn secondary small" type="button">打开原始 VS Code 设置</button>
+            </div>
+          </div>
+        </details>
       </div>
 
-      <div class="profile-bar-wrap">
-        <div id="profileBar" class="profile-bar"></div>
-      </div>
-
-      <div class="grid-3">
-        <div class="field span-2">
-          <label for="profileName">当前服务器档案名称</label>
-          <input id="profileName" type="text" placeholder="例如 AWS 主力 / 同事 Antigravity" />
-        </div>
-        <div class="field" style="justify-content: flex-end;">
-          <button id="deleteProfileBtn" class="btn secondary small" type="button" style="height: 33px;">删除此档案</button>
-        </div>
-      </div>
-
-      <div class="field">
-        <label>远程 AI 后端引擎（支持 Claude Code / Antigravity 秒切，后续可扩展 Codex）</label>
-        <div class="seg-group" id="engineModeGroup">
-          <button type="button" class="seg-btn active" data-engine-mode="claude">Claude Code (claude)</button>
-          <button type="button" class="seg-btn" data-engine-mode="antigravity">Google Antigravity (agy)</button>
-        </div>
-      </div>
-
-      <div class="grid-3">
-        <div class="field span-2">
-          <label for="sshHost">服务器地址 (IP 或域名)</label>
-          <input id="sshHost" type="text" placeholder="例如 1.2.3.4 或 my-vps.example.com" />
-        </div>
-        <div class="field">
-          <label for="sshPort">SSH 端口</label>
-          <input id="sshPort" type="number" min="1" max="65535" placeholder="22" />
-        </div>
-      </div>
-
-      <div class="grid-3">
-        <div class="field">
-          <label for="sshUser">SSH 用户名</label>
-          <input id="sshUser" type="text" placeholder="ubuntu" />
-        </div>
-        <div class="field span-2">
-          <label for="sshKeyPath">本地 SSH 私钥 (.pem)</label>
-          <div class="input-with-btn">
-            <input id="sshKeyPath" type="text" placeholder="例如 ~/.ssh/my-server.pem" />
-            <button id="pickKeyBtn" class="btn secondary small" type="button">选择文件</button>
+      <!-- 1B. 服务器新增 / 编辑与装机子页（全插件唯一一份服务器配置表单） -->
+      <div id="serverDetailView" class="subview-stack" style="display:none;">
+        <div class="subpage-bar">
+          <div class="subpage-bar-left">
+            <button id="backToServersBtn" class="btn secondary small" type="button">← 返回服务器列表</button>
+            <h2 id="detailPageTitle" class="subpage-title">配置服务器</h2>
+            <span id="detailActiveTag" class="target-inline-tag"></span>
+          </div>
+          <div class="card-head-actions">
+            <button id="detailExportBtn" class="btn secondary small" type="button" title="将此服务器参数与 SSH 私钥加密导出为 .ddn 文件">导出分享包</button>
+            <button id="deleteProfileBtn" class="btn secondary small" type="button">删除此档案</button>
           </div>
         </div>
-      </div>
 
-      <div class="field">
-        <label>SSH 代理策略（不写死端口，随时切换）</label>
-        <div class="seg-group" id="proxyModeGroup">
-          <button type="button" class="seg-btn" data-proxy-mode="auto">自动跟随环境代理 (推荐)</button>
-          <button type="button" class="seg-btn" data-proxy-mode="off">强制直连</button>
-          <button type="button" class="seg-btn" data-proxy-mode="custom">自定义代理地址</button>
-        </div>
-        <div id="proxyAutoHint" class="field-hint"></div>
-        <div id="proxyCustomWrap" class="custom-proxy-wrap">
-          <input id="sshProxyCustom" type="text" placeholder="例如 http://127.0.0.1:8080 或 socks5://127.0.0.1:1080" />
-        </div>
-      </div>
+        <div id="wizTargetBanner" class="target-banner"></div>
 
-      <div class="card-footer">
-        <button id="testConnBtn" class="btn secondary" type="button">测试连接</button>
-        <div id="testResultBox" class="test-result"></div>
-      </div>
-    </section>
+        <!-- 子页卡片 1：基础连接参数与免密私钥 -->
+        <section class="card">
+          <div class="step-head">
+            <span class="step-num">1</span>
+            <div>
+              <h2>基础连接参数与 SSH 私钥</h2>
+              <p class="card-desc">填写服务器地址、引擎与私钥；如果 VPS 只给了密码，展开下方一键生成免密私钥。</p>
+            </div>
+          </div>
 
-    <details class="card advanced-card">
-      <summary class="advanced-summary">
-        <span>高级路径、端口与诊断日志</span>
-        <span class="summary-hint">通常保持默认即可</span>
-      </summary>
-      <div class="advanced-body">
-        <div class="grid-2">
+          <div class="grid-3">
+            <div class="field">
+              <label for="wizTargetName">服务器档案名称</label>
+              <input id="wizTargetName" type="text" placeholder="例如 AWS 主力 / 同事 Antigravity" />
+            </div>
+            <div class="field">
+              <label for="wizTargetEngine">远程 AI 后端引擎</label>
+              <select id="wizTargetEngine">
+                <option value="claude">Claude Code (claude)</option>
+                <option value="antigravity">Google Antigravity (agy)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="wizTargetRemotePort">远程隧道端口（同机多人请错开）</label>
+              <div class="input-with-btn">
+                <input id="wizTargetRemotePort" type="number" min="1024" max="65535" placeholder="7676" />
+                <button id="wizSuggestPortBtn" class="btn secondary small" type="button" title="按当前 IP 自动建议不冲突端口">自动</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-3">
+            <div class="field span-2">
+              <label for="wizTargetHost">服务器地址 (IP 或域名)</label>
+              <input id="wizTargetHost" type="text" placeholder="例如 1.2.3.4 或 my-vps.example.com" />
+            </div>
+            <div class="field">
+              <label for="wizTargetPort">SSH 端口</label>
+              <input id="wizTargetPort" type="number" min="1" max="65535" placeholder="22" />
+            </div>
+          </div>
+
+          <div class="grid-3">
+            <div class="field">
+              <label for="wizTargetUser">SSH 用户名</label>
+              <input id="wizTargetUser" type="text" placeholder="ubuntu / claude / alice" />
+            </div>
+            <div class="field span-2">
+              <label for="wizTargetKeyPath">本地 SSH 私钥 (.pem)</label>
+              <div class="input-with-btn">
+                <input id="wizTargetKeyPath" type="text" placeholder="例如 ~/.ssh/claude-bridge_x.x.x.x" />
+                <button id="wizPickKeyBtn" class="btn secondary small" type="button">选择私钥</button>
+              </div>
+            </div>
+          </div>
+
           <div class="field">
-            <label for="localPort">本地 DevSpace 端口</label>
-            <input id="localPort" type="number" min="1" max="65535" />
+            <label>SSH 代理策略（不写死端口，随时切换）</label>
+            <div class="seg-group" id="proxyModeGroup">
+              <button type="button" class="seg-btn" data-proxy-mode="auto">自动跟随环境代理 (推荐)</button>
+              <button type="button" class="seg-btn" data-proxy-mode="off">强制直连</button>
+              <button type="button" class="seg-btn" data-proxy-mode="custom">自定义代理地址</button>
+            </div>
+            <div id="proxyAutoHint" class="field-hint"></div>
+            <div id="proxyCustomWrap" class="custom-proxy-wrap">
+              <input id="sshProxyCustom" type="text" placeholder="例如 http://127.0.0.1:8080 或 socks5://127.0.0.1:1080" />
+            </div>
           </div>
-          <div class="field">
-            <label for="remotePort">远程回环映射端口</label>
-            <input id="remotePort" type="number" min="1" max="65535" />
+
+          <details class="sub-expander">
+            <summary>高级选项：自定义远程 CLI 命令路径（默认留空自动匹配）</summary>
+            <div class="sub-expander-body">
+              <div class="field">
+                <label for="remoteClaudePath">远程 CLI 命令或绝对路径（Claude 默认 claude，Antigravity 默认 agy）</label>
+                <input id="remoteClaudePath" type="text" placeholder="claude 或 agy" />
+              </div>
+            </div>
+          </details>
+
+          <details class="sub-expander" id="passwordlessBox">
+            <summary>没有 .pem 私钥？用密码一键生成免密私钥（支持 root 自动创建普通用户）</summary>
+            <div class="sub-expander-body">
+              <div class="grid-3">
+                <div class="field span-2">
+                  <label for="pwHost">VPS 地址 (IP / 域名)</label>
+                  <input id="pwHost" type="text" placeholder="留空则沿用上方服务器地址" />
+                </div>
+                <div class="field">
+                  <label for="pwPort">SSH 端口</label>
+                  <input id="pwPort" type="number" min="1" max="65535" placeholder="22" />
+                </div>
+              </div>
+              <div class="grid-3">
+                <div class="field">
+                  <label for="pwUser">初始用户名</label>
+                  <input id="pwUser" type="text" value="root" placeholder="root 或 ubuntu" />
+                </div>
+                <div class="field span-2">
+                  <label for="pwPassword">一次性登录密码（仅用于此次上传公钥，绝不保存）</label>
+                  <input id="pwPassword" type="password" autocomplete="off" placeholder="输入 VPS 登录密码" />
+                </div>
+              </div>
+              <div class="grid-2" id="pwNonRootRow">
+                <div class="field" style="justify-content:center;">
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                    <input id="pwCreateNonRoot" type="checkbox" checked />
+                    <span>自动创建独立普通用户（同机 2~4 位同事请为每人建不同用户名）</span>
+                  </label>
+                </div>
+                <div class="field">
+                  <label for="pwNewUserName">新建普通用户名（如 claude / alice / bob）</label>
+                  <input id="pwNewUserName" type="text" value="claude" placeholder="claude 或同事英文名" />
+                </div>
+              </div>
+              <div class="inline-actions">
+                <button id="wizPasswordlessBtn" class="btn primary small" type="button">用密码一键配置免密登录</button>
+              </div>
+              <pre id="wizPasswordlessLog" class="wizard-log"></pre>
+            </div>
+          </details>
+
+          <div class="card-footer">
+            <div class="inline-actions">
+              <button id="wizSaveTargetBtn" class="btn secondary" type="button">保存参数</button>
+              <button id="testConnBtn" class="btn secondary" type="button">测试连接</button>
+              <button id="detailSaveUseBtn" class="btn primary" type="button">保存并切换使用</button>
+            </div>
+            <div id="testResultBox" class="test-result"></div>
           </div>
-        </div>
-        <div class="grid-2">
-          <div class="field">
-            <label for="devspacePath">本地 devspace 路径（留空自动查找）</label>
-            <input id="devspacePath" type="text" placeholder="留空自动搜索 PATH 与 nvm" />
+        </section>
+
+        <!-- 子页卡片 2：一键装机 -->
+        <section class="card">
+          <div class="step-head">
+            <span class="step-num">2</span>
+            <div>
+              <h2>一键初始化远程 VPS（新机只需跑一次）</h2>
+              <p class="card-desc">自动安装对应 AI CLI、注册 DevSpace MCP 与极简网页登录桌面；如果这台机子同事已经帮你初始化好，可直接跳到第 3 步。</p>
+            </div>
           </div>
-          <div class="field">
-            <label for="remoteClaudePath">远程 CLI 命令或路径（Claude 默认 claude，Antigravity 默认 agy）</label>
-            <input id="remoteClaudePath" type="text" placeholder="claude 或 agy" />
+          <div class="grid-3">
+            <div class="field">
+              <label for="wizTimezone">VPS 地区时区</label>
+              <select id="wizTimezone">
+                <option value="America/New_York">美东 (America/New_York)</option>
+                <option value="America/Los_Angeles">美西 (America/Los_Angeles)</option>
+                <option value="Europe/London">欧洲 (Europe/London)</option>
+                <option value="Asia/Tokyo">日本 (Asia/Tokyo)</option>
+                <option value="Asia/Singapore">新加坡 (Asia/Singapore)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="wizGeometry">临时桌面最大分辨率</label>
+              <select id="wizGeometry">
+                <option value="1366x768">1366 × 768（推荐上限）</option>
+                <option value="1280x720">1280 × 720（更省带宽）</option>
+              </select>
+            </div>
+            <div class="field" style="justify-content: flex-end;">
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-bottom:6px;">
+                <input id="wizWithDesktop" type="checkbox" checked />
+                <span>安装极简 noVNC 登录桌面</span>
+              </label>
+            </div>
           </div>
-        </div>
-        <div class="inline-actions" style="margin-top: 8px;">
-          <button id="openLogBtn" class="btn secondary small" type="button">打开诊断日志 (bridge.log)</button>
-          <button id="openRawSettingsBtn" class="btn secondary small" type="button">打开原始 VS Code 设置</button>
-        </div>
+          <div class="inline-actions">
+            <button id="wizSetupVpsBtn" class="btn primary" type="button">一键初始化远程 VPS</button>
+            <span id="wizStep2Target" class="target-inline-tag"></span>
+          </div>
+          <pre id="wizVpsLog" class="wizard-log"></pre>
+        </section>
+
+        <!-- 子页卡片 3：远程网页登录与一次性授权 -->
+        <section class="card">
+          <div class="step-head">
+            <span class="step-num">3</span>
+            <div>
+              <h2>免客户端打开远程登录画面（一次性授权）</h2>
+              <p class="card-desc" id="wizStep3Desc">无需安装 RustDesk！在远程终端输入 <code>claude</code> 登录账号，再输入 <code>/mcp</code> 授权 DevSpace。需要粘贴时点下方「同步本机剪贴板到远程」，浏览器按 <code>Ctrl+V</code>、终端按 <code>Ctrl+Shift+V</code> 即可。</p>
+            </div>
+          </div>
+          <div id="wizDesktopStatus" class="field-hint">当前状态：未启动（平时 0 内存占用）</div>
+          <div class="inline-actions">
+            <button id="wizStartDesktopBtn" class="btn primary" type="button">打开远程登录画面（网页直连）</button>
+            <button id="wizReopenDesktopBtn" class="btn secondary small" type="button" style="display:none;">重新打开浏览器</button>
+            <button id="wizStopDesktopBtn" class="btn secondary small" type="button" style="display:none;">关闭临时桌面释放内存</button>
+          </div>
+          <div class="clipboard-bar">
+            <span class="clip-hint">远程粘贴助手（按需点一次同步，不在后台监听）：</span>
+            <button id="wizSyncClipboardBtn" class="btn secondary small" type="button">同步本机剪贴板到远程</button>
+            <button id="wizSendPwToRemoteBtn" class="btn secondary small" type="button">一键发 DevSpace 密码到远程</button>
+            <button id="wizCopyPwBtn2" class="btn secondary small" type="button">复制 DevSpace 密码</button>
+          </div>
+        </section>
+
+        <!-- 子页卡片 4：验收与切换 -->
+        <section class="card">
+          <div class="step-head">
+            <span class="step-num">4</span>
+            <div>
+              <h2>一键验收并切换到此服务器</h2>
+              <p class="card-desc" id="wizStep4Desc">检查当前目标 VPS 的 CLI 登录与 DevSpace MCP 是否全部绿灯；验收通过后再关闭临时桌面并切换到此服务器对话。</p>
+            </div>
+          </div>
+          <div id="wizVerifyChecklist" class="checklist"></div>
+          <div id="wizVerifySummary" class="field-hint"></div>
+          <div class="inline-actions">
+            <button id="wizVerifyBtn" class="btn secondary" type="button">一键检测授权状态</button>
+            <button id="wizFinishBtn" class="btn primary" type="button">关闭临时桌面并开始对话</button>
+          </div>
+        </section>
       </div>
-    </details>
     </div>
 
     <!-- Tab 2：规则、记忆与 Skill 知识库 -->
@@ -2014,218 +2273,6 @@ export class SettingsPanel {
     </section>
     </div>
 
-    <!-- Tab 2：新机配置向导（4 步图形化一键部署） -->
-    <div id="tab-wizard" class="tab-pane">
-      <!-- Step 1 -->
-      <section class="card">
-        <div class="step-head">
-          <span class="step-num">1</span>
-          <div>
-            <h2>本机 DevSpace 一键准备</h2>
-            <p class="card-desc">自动检查 Node、安装 DevSpace、授权本地代码目录、关闭本地 subagents 并设置 365 天免重输密码。</p>
-          </div>
-        </div>
-        <div id="wizLocalChecklist" class="checklist"></div>
-        <div class="field">
-          <label for="wizProjectRoot">授权给 DevSpace 的本地项目根目录</label>
-          <div class="input-with-btn">
-            <input id="wizProjectRoot" type="text" placeholder="例如 /home/you/project 或 D:\projects" />
-            <button id="wizPickRootBtn" class="btn secondary small" type="button">选择文件夹</button>
-            <button id="wizSetupLocalBtn" class="btn primary small" type="button">一键安装并初始化</button>
-          </div>
-        </div>
-        <div id="wizPasswordRow" class="password-box" style="display:none;">
-          <span class="pw-label">DevSpace Owner Password：</span>
-          <code id="wizOwnerPw" class="pw-val">••••••••</code>
-          <button id="wizTogglePwBtn" class="btn secondary small" type="button">显示</button>
-          <button id="wizCopyPwBtn" class="btn secondary small" type="button">复制密码</button>
-        </div>
-        <pre id="wizLocalLog" class="wizard-log"></pre>
-      </section>
-
-      <!-- Step 2 -->
-      <section class="card">
-        <div class="card-head with-actions">
-          <div class="step-head">
-            <span class="step-num">2</span>
-            <div>
-              <h2>新 VPS 免密配置与一键装机</h2>
-              <p class="card-desc">若同事已发给你 .ddn 加密配置文件，直接点右侧「导入新配置」即可自动填好全部参数与私钥并验证。</p>
-            </div>
-          </div>
-          <div class="card-head-actions">
-            <button id="wizExportProfileBtn" class="btn secondary small" type="button" title="将当前目标档案与 SSH 私钥加密导出为 .ddn 文件">导出分享包</button>
-            <button id="wizImportProfileBtn" class="btn primary small" type="button" title="导入同事分享的 .ddn 加密配置并自动验证">导入新配置</button>
-          </div>
-        </div>
-
-        <div class="profile-bar-wrap">
-          <div id="wizProfileBar" class="profile-bar"></div>
-        </div>
-
-        <div id="wizTargetBanner" class="target-banner"></div>
-
-        <div class="target-mini-form">
-          <div class="grid-3">
-            <div class="field">
-              <label for="wizTargetName">目标档案名称</label>
-              <input id="wizTargetName" type="text" placeholder="例如 同事A-Antigravity / 备用机" />
-            </div>
-            <div class="field">
-              <label for="wizTargetEngine">远程 AI 后端引擎</label>
-              <select id="wizTargetEngine">
-                <option value="claude">Claude Code (claude)</option>
-                <option value="antigravity">Google Antigravity (agy)</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="wizTargetRemotePort">远程隧道端口（同机多人请错开）</label>
-              <div class="input-with-btn">
-                <input id="wizTargetRemotePort" type="number" min="1024" max="65535" placeholder="7676" />
-                <button id="wizSuggestPortBtn" class="btn secondary small" type="button" title="按当前 IP 自动建议不冲突端口">自动</button>
-              </div>
-            </div>
-          </div>
-          <div class="grid-3">
-            <div class="field span-2">
-              <label for="wizTargetHost">目标服务器地址 (IP / 域名)</label>
-              <input id="wizTargetHost" type="text" placeholder="例如 1.2.3.4" />
-            </div>
-            <div class="field">
-              <label for="wizTargetPort">SSH 端口</label>
-              <input id="wizTargetPort" type="number" min="1" max="65535" placeholder="22" />
-            </div>
-          </div>
-          <div class="grid-3">
-            <div class="field">
-              <label for="wizTargetUser">SSH 用户名（同机多人各自独立）</label>
-              <input id="wizTargetUser" type="text" placeholder="ubuntu / claude / alice" />
-            </div>
-            <div class="field span-2">
-              <label for="wizTargetKeyPath">目标本地私钥 (.pem / 无私钥请展开下方用密码一键生成)</label>
-              <div class="input-with-btn">
-                <input id="wizTargetKeyPath" type="text" placeholder="例如 ~/.ssh/claude-bridge_x.x.x.x" />
-                <button id="wizPickKeyBtn" class="btn secondary small" type="button">选择私钥</button>
-                <button id="wizSaveTargetBtn" class="btn secondary small" type="button">保存参数</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <details class="sub-expander" id="passwordlessBox">
-          <summary>没有 .pem 私钥？用密码一键生成免密私钥（支持 root 自动创建普通用户）</summary>
-          <div class="sub-expander-body">
-            <div class="grid-3">
-              <div class="field span-2">
-                <label for="pwHost">VPS 地址 (IP / 域名)</label>
-                <input id="pwHost" type="text" placeholder="留空则沿用上方目标服务器地址" />
-              </div>
-              <div class="field">
-                <label for="pwPort">SSH 端口</label>
-                <input id="pwPort" type="number" min="1" max="65535" placeholder="22" />
-              </div>
-            </div>
-            <div class="grid-3">
-              <div class="field">
-                <label for="pwUser">初始用户名</label>
-                <input id="pwUser" type="text" value="root" placeholder="root 或 ubuntu" />
-              </div>
-              <div class="field span-2">
-                <label for="pwPassword">一次性登录密码（仅用于此次上传公钥，绝不保存）</label>
-                <input id="pwPassword" type="password" autocomplete="off" placeholder="输入 VPS 登录密码" />
-              </div>
-            </div>
-            <div class="grid-2" id="pwNonRootRow">
-              <div class="field" style="justify-content:center;">
-                <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-                  <input id="pwCreateNonRoot" type="checkbox" checked />
-                  <span>自动创建独立普通用户（同机 2~4 位同事请为每人建不同用户名）</span>
-                </label>
-              </div>
-              <div class="field">
-                <label for="pwNewUserName">新建普通用户名（如 claude / alice / bob）</label>
-                <input id="pwNewUserName" type="text" value="claude" placeholder="claude 或同事英文名" />
-              </div>
-            </div>
-            <div class="inline-actions">
-              <button id="wizPasswordlessBtn" class="btn primary small" type="button">用密码一键配置免密登录</button>
-            </div>
-            <pre id="wizPasswordlessLog" class="wizard-log"></pre>
-          </div>
-        </details>
-
-        <div class="grid-3">
-          <div class="field">
-            <label for="wizTimezone">VPS 地区时区</label>
-            <select id="wizTimezone">
-              <option value="America/New_York">美东 (America/New_York)</option>
-              <option value="America/Los_Angeles">美西 (America/Los_Angeles)</option>
-              <option value="Europe/London">欧洲 (Europe/London)</option>
-              <option value="Asia/Tokyo">日本 (Asia/Tokyo)</option>
-              <option value="Asia/Singapore">新加坡 (Asia/Singapore)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="wizGeometry">临时桌面最大分辨率</label>
-            <select id="wizGeometry">
-              <option value="1366x768">1366 × 768（推荐上限）</option>
-              <option value="1280x720">1280 × 720（更省带宽）</option>
-            </select>
-          </div>
-          <div class="field" style="justify-content: flex-end;">
-            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-bottom:6px;">
-              <input id="wizWithDesktop" type="checkbox" checked />
-              <span>安装极简 noVNC 登录桌面</span>
-            </label>
-          </div>
-        </div>
-        <div class="inline-actions">
-          <button id="wizSetupVpsBtn" class="btn primary" type="button">一键初始化远程 VPS</button>
-          <span id="wizStep2Target" class="target-inline-tag"></span>
-        </div>
-        <pre id="wizVpsLog" class="wizard-log"></pre>
-      </section>
-
-      <!-- Step 3 -->
-      <section class="card">
-        <div class="step-head">
-          <span class="step-num">3</span>
-          <div>
-            <h2>免客户端打开远程登录画面（一次性授权）</h2>
-            <p class="card-desc" id="wizStep3Desc">无需安装 RustDesk！在远程终端输入 <code>claude</code> 登录账号，再输入 <code>/mcp</code> 授权 DevSpace。需要粘贴时点下方「同步本机剪贴板到远程」，浏览器按 <code>Ctrl+V</code>、终端按 <code>Ctrl+Shift+V</code> 即可。</p>
-          </div>
-        </div>
-        <div id="wizDesktopStatus" class="field-hint">当前状态：未启动（平时 0 内存占用）</div>
-        <div class="inline-actions">
-          <button id="wizStartDesktopBtn" class="btn primary" type="button">打开远程登录画面（网页直连）</button>
-          <button id="wizReopenDesktopBtn" class="btn secondary small" type="button" style="display:none;">重新打开浏览器</button>
-          <button id="wizStopDesktopBtn" class="btn secondary small" type="button" style="display:none;">关闭临时桌面释放内存</button>
-        </div>
-        <div class="clipboard-bar">
-          <span class="clip-hint">远程粘贴助手（按需点一次同步，不在后台监听）：</span>
-          <button id="wizSyncClipboardBtn" class="btn secondary small" type="button">同步本机剪贴板到远程</button>
-          <button id="wizSendPwToRemoteBtn" class="btn secondary small" type="button">一键发 DevSpace 密码到远程</button>
-          <button id="wizCopyPwBtn2" class="btn secondary small" type="button">复制 DevSpace 密码</button>
-        </div>
-      </section>
-
-      <!-- Step 4 -->
-      <section class="card">
-        <div class="step-head">
-          <span class="step-num">4</span>
-          <div>
-            <h2>一键验收并切换到此服务器</h2>
-            <p class="card-desc" id="wizStep4Desc">检查当前目标 VPS 的 CLI 登录与 DevSpace MCP 是否全部绿灯；验收通过后再关闭临时桌面并切换到此服务器对话。</p>
-          </div>
-        </div>
-        <div id="wizVerifyChecklist" class="checklist"></div>
-        <div id="wizVerifySummary" class="field-hint"></div>
-        <div class="inline-actions">
-          <button id="wizVerifyBtn" class="btn secondary" type="button">一键检测授权状态</button>
-          <button id="wizFinishBtn" class="btn primary" type="button">关闭临时桌面并开始对话</button>
-        </div>
-      </section>
-    </div>
   </div>
 
   <script nonce="${nonce}" src="${jsUri}"></script>

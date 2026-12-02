@@ -23,6 +23,9 @@ import { Marked, Renderer, Tokenizer } from "marked";
   let editingTabId = null;
   let editingHistoryId = null;
   const renderedMsgCache = new Map();
+  // 记录用户手动展开过的折叠工具组与思考块，流式刷新时保持展开不回弹
+  const expandedToolGroups = new Set();
+  const expandedThinkingBlocks = new Set();
 
   function escapeHtml(str) {
     return String(str ?? "")
@@ -2798,6 +2801,30 @@ import { Marked, Renderer, Tokenizer } from "marked";
   }
 
   function bindMessageInteractions(root) {
+    root.querySelectorAll("details[data-fold-tools]").forEach((det) => {
+      det.addEventListener("toggle", () => {
+        const mid = det.dataset.foldTools;
+        if (!mid) return;
+        if (det.open) {
+          expandedToolGroups.add(mid);
+        } else {
+          expandedToolGroups.delete(mid);
+        }
+      });
+    });
+
+    root.querySelectorAll("details[data-fold-thinking]").forEach((det) => {
+      det.addEventListener("toggle", () => {
+        const mid = det.dataset.foldThinking;
+        if (!mid) return;
+        if (det.open) {
+          expandedThinkingBlocks.add(mid);
+        } else {
+          expandedThinkingBlocks.delete(mid);
+        }
+      });
+    });
+
     root.querySelectorAll("[data-jump-session]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.preventDefault();
@@ -3008,32 +3035,93 @@ import { Marked, Renderer, Tokenizer } from "marked";
     let html = '<div class="msg-assistant" data-msg-id="' + escapeHtml(m.id) + '">';
 
     if (m.thinking && m.thinking.trim()) {
+      const isActivelyThinking =
+        isStreamingThis &&
+        (!m.tools || m.tools.length === 0) &&
+        !(m.text && m.text.trim());
+      const thinkOpen = expandedThinkingBlocks.has(m.id) ? " open" : "";
+      const thinkIcon = isActivelyThinking
+        ? '<span class="tool-spinner"></span>'
+        : '<span style="color:var(--claude-orange)">✦</span>';
+      const thinkLabel = isActivelyThinking ? "正在思考..." : "思考过程（点击展开）";
       html +=
-        '<details class="thinking-block"><summary>' +
-        '<span style="color:var(--claude-orange)">✦</span><span>Thinking</span>' +
+        '<details class="thinking-block" data-fold-thinking="' + escapeHtml(m.id) + '"' + thinkOpen + "><summary>" +
+        thinkIcon + "<span>" + thinkLabel + "</span>" +
         "</summary>" +
         '<div class="thinking-body">' + escapeHtml(m.thinking) + "</div></details>";
     }
 
     if (m.tools && m.tools.length > 0) {
-      html += '<div class="tools-stack">';
-      m.tools.forEach((t) => {
+      const renderSingleToolRow = (t, forceSpin) => {
         const verb = formatToolVerb(t.name);
         const target = t.filePath ? shortPath(t.filePath, workspacePath) : t.inputSummary;
         const fileBtn = t.filePath
           ? '<span class="tool-open-link" data-open-file="' + escapeHtml(t.filePath) + '">↗ 在编辑器中打开 ' + escapeHtml(shortPath(t.filePath, workspacePath)) + "</span>\n"
           : "";
         const outSection = t.output ? "\n--- Output ---\n" + escapeHtml(t.output) : "";
-        html +=
+        const showSpinner = t.status === "running" || forceSpin;
+        const statusIndicator = showSpinner
+          ? '<span class="tool-spinner"></span>'
+          : '<span class="tool-dot ' + escapeHtml(t.status) + '"></span>';
+        return (
           '<details class="tool-row">' +
           "<summary>" +
-          '<span class="tool-dot ' + escapeHtml(t.status) + '"></span>' +
+          statusIndicator +
           '<span class="tool-verb">' + escapeHtml(verb) + "</span>" +
           '<span class="tool-target">' + escapeHtml(target) + "</span>" +
           "</summary>" +
           '<div class="tool-detail">' + fileBtn + escapeHtml(t.inputRaw) + outSection + "</div>" +
-          "</details>";
-      });
+          "</details>"
+        );
+      };
+
+      const totalTools = m.tools.length;
+      const isExpanded = expandedToolGroups.has(m.id);
+      const hasAnswerText = Boolean(m.text && m.text.trim());
+
+      html += '<div class="tools-stack">';
+      if (isStreamingThis) {
+        // 运行中：只直接露出最近 2 个操作（最新一步带转圈动画），前面的操作自动收进折叠组
+        const tailCount = 2;
+        const hiddenTools = totalTools > tailCount ? m.tools.slice(0, totalTools - tailCount) : [];
+        const recentTools = totalTools > tailCount ? m.tools.slice(totalTools - tailCount) : m.tools;
+
+        if (hiddenTools.length > 0) {
+          html +=
+            '<details class="tools-folded-group" data-fold-tools="' + escapeHtml(m.id) + '"' + (isExpanded ? " open" : "") + ">" +
+            '<summary class="tools-folded-summary">' +
+            '<span class="fold-chevron">▸</span>' +
+            "<span>已完成前 " + hiddenTools.length + " 步操作（点击展开）</span>" +
+            "</summary>" +
+            '<div class="tools-folded-list">' +
+            hiddenTools.map((t) => renderSingleToolRow(t, false)).join("") +
+            "</div></details>";
+        }
+
+        recentTools.forEach((t, idx) => {
+          const isLatestActive =
+            idx === recentTools.length - 1 && !hasAnswerText && t.status !== "error";
+          html += renderSingleToolRow(t, isLatestActive);
+        });
+      } else {
+        // 已完成：整体折叠成干净的一行摘要，避免几十条工具记录刷屏，点击随时展开查看全部
+        const lastTool = m.tools[totalTools - 1];
+        const lastTarget = lastTool.filePath
+          ? shortPath(lastTool.filePath, workspacePath)
+          : lastTool.inputSummary;
+        const hasErr = m.tools.some((t) => t.status === "error");
+        html +=
+          '<details class="tools-folded-group done" data-fold-tools="' + escapeHtml(m.id) + '"' + (isExpanded ? " open" : "") + ">" +
+          '<summary class="tools-folded-summary">' +
+          '<span class="tool-dot ' + (hasErr ? "error" : "done") + '"></span>' +
+          '<span class="fold-chevron">▸</span>' +
+          "<span>已执行 " + totalTools + " 步操作</span>" +
+          (lastTarget ? '<span class="tools-folded-tail">· ' + escapeHtml(lastTarget) + "</span>" : "") +
+          "</summary>" +
+          '<div class="tools-folded-list">' +
+          m.tools.map((t) => renderSingleToolRow(t, false)).join("") +
+          "</div></details>";
+      }
       html += "</div>";
     }
 

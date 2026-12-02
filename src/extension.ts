@@ -22,7 +22,7 @@ export function activate(context: vscode.ExtensionContext): void {
   setExtensionRootPath(context.extensionPath);
   const outputChannel = vscode.window.createOutputChannel("DuDuNiao · 渡渡鸟");
   const logger = new BridgeLogger(outputChannel);
-  const profileStore = new ProfileStore();
+  const profileStore = new ProfileStore(context.workspaceState);
   const localMcpManager = new LocalMcpManager(logger);
   bridgeManager = new BridgeManager(logger, localMcpManager);
   terminalManager = new TerminalManager(logger);
@@ -113,6 +113,9 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       }
       prevBridgeStatus = st.status;
+    }),
+    profileStore.onDidChangeActiveProfile(() => {
+      updateStatusBar(bridgeManager!.getState());
     })
   );
 

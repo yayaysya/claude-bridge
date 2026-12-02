@@ -10,6 +10,7 @@ import {
   getDefaultCliBinary,
   normalizeEngineType,
   resolveRemoteCliPath,
+  setActiveProfileResolver,
   updateBridgeConfigValues,
 } from "./config";
 
@@ -62,28 +63,82 @@ interface ProfilesFileData {
 const DATA_DIR = path.join(os.homedir(), ".claude-bridge");
 const PROFILES_FILE = path.join(DATA_DIR, "profiles.json");
 
+const WINDOW_PROFILE_STATE_KEY = "claudeBridge.windowProfileId";
+
 /**
- * 多 VPS 服务器档案管理器（持久化存储在 ~/.claude-bridge/profiles.json）
- * - 支持维护多台 VPS（不同账号/不同地区/同事测试机），一键切换不互踩；
- * - 切换时同步写入 claudeBridge.* 配置，所有底层模块零侵入自动生效。
+ * 多 VPS 服务器档案管理器（档案列表持久化在 ~/.claude-bridge/profiles.json）
+ * - 每个 VS Code 窗口/工作区独立记住自己当前选中的服务器（workspaceState），
+ *   支持窗口 1 连服务器 A、窗口 2 同时连服务器 B，互不抢占覆盖；
+ * - 读写前自动按文件 mtime 同步磁盘最新档案列表，多窗口增删改服务器实时互通。
  */
 export class ProfileStore {
   private profiles: ServerProfile[] = [];
-  private activeProfileId = "default";
+  /** 全局默认档案 ID（新工作区首次打开尚未单独选服务器时回退使用） */
+  private defaultActiveProfileId = "default";
+  /** 当前 VS Code 窗口独立选中的档案 ID */
+  private windowProfileId: string | undefined;
+  private lastLoadedMtimeMs = 0;
 
   private readonly changeEmitter = new vscode.EventEmitter<ServerProfile>();
   public readonly onDidChangeActiveProfile = this.changeEmitter.event;
 
-  constructor() {
+  constructor(private readonly workspaceState?: vscode.Memento) {
+    this.windowProfileId = this.workspaceState?.get<string>(WINDOW_PROFILE_STATE_KEY);
     this.loadOrBootstrap();
+    setActiveProfileResolver(() => this.getActiveProfile());
+  }
+
+  private getEffectiveActiveId(): string {
+    if (this.windowProfileId && this.profiles.some((p) => p.id === this.windowProfileId)) {
+      return this.windowProfileId;
+    }
+    if (this.profiles.some((p) => p.id === this.defaultActiveProfileId)) {
+      return this.defaultActiveProfileId;
+    }
+    return this.profiles[0]?.id ?? "default";
+  }
+
+  /** 若其他窗口更新了 profiles.json，自动无感热加载最新档案列表 */
+  private reloadFromDiskIfNeeded(): void {
+    try {
+      if (!fs.existsSync(PROFILES_FILE)) {
+        return;
+      }
+      const stat = fs.statSync(PROFILES_FILE);
+      if (stat.mtimeMs <= this.lastLoadedMtimeMs) {
+        return;
+      }
+      const raw = fs.readFileSync(PROFILES_FILE, "utf8");
+      const parsed = JSON.parse(raw) as ProfilesFileData;
+      if (parsed && Array.isArray(parsed.profiles) && parsed.profiles.length > 0) {
+        this.profiles = parsed.profiles.map((p) => {
+          const eng = normalizeEngineType(p.engine);
+          return {
+            ...p,
+            engine: eng,
+            remoteClaudePath: resolveRemoteCliPath({
+              engine: eng,
+              remoteClaudePath: p.remoteClaudePath,
+            }),
+          };
+        });
+        this.defaultActiveProfileId = parsed.activeProfileId || this.profiles[0].id;
+        this.lastLoadedMtimeMs = stat.mtimeMs;
+      }
+    } catch {
+      // 忽略瞬时读写竞争
+    }
   }
 
   public listProfiles(): ServerProfile[] {
+    this.reloadFromDiskIfNeeded();
     return this.profiles.map((p) => ({ ...p }));
   }
 
   public getActiveProfile(): ServerProfile {
-    const found = this.profiles.find((p) => p.id === this.activeProfileId);
+    this.reloadFromDiskIfNeeded();
+    const activeId = this.getEffectiveActiveId();
+    const found = this.profiles.find((p) => p.id === activeId);
     if (found) {
       return { ...found };
     }
@@ -91,6 +146,7 @@ export class ProfileStore {
   }
 
   public getProfileById(id: string): ServerProfile | undefined {
+    this.reloadFromDiskIfNeeded();
     const found = this.profiles.find((p) => p.id === id);
     return found ? { ...found } : undefined;
   }
@@ -114,11 +170,12 @@ export class ProfileStore {
     return port;
   }
 
-  /** 新增一个空白服务器档案（默认激活；向导新建时可传 makeActive: false 避免影响聊天主力机） */
+  /** 新增一个空白服务器档案（默认在本窗口激活；编辑子页新建时传 makeActive: false 避免影响当前连接） */
   public async createProfile(
     name?: string,
     options?: { makeActive?: boolean; engine?: AgentEngineType; sshHost?: string }
   ): Promise<ServerProfile> {
+    this.reloadFromDiskIfNeeded();
     const makeActive = options?.makeActive ?? true;
     const engine = normalizeEngineType(options?.engine);
     const idx = this.profiles.length + 1;
@@ -140,22 +197,25 @@ export class ProfileStore {
     };
     this.profiles.push(profile);
     if (makeActive) {
-      this.activeProfileId = profile.id;
+      this.windowProfileId = profile.id;
+      this.defaultActiveProfileId = profile.id;
+      await this.workspaceState?.update(WINDOW_PROFILE_STATE_KEY, profile.id);
     }
     this.persist();
     if (makeActive) {
-      await this.applyToVsCodeConfig(profile);
       this.changeEmitter.fire(this.getActiveProfile());
     }
     return { ...profile };
   }
 
-  /** 保存/更新指定档案（若当前就是活跃档案则同步写入 VS Code 配置） */
+  /** 保存/更新指定档案（按当前窗口独立维护选中态，不污染其他 VS Code 窗口） */
   public async saveProfile(
     patch: Partial<ServerProfile> & { id?: string },
     makeActive = false
   ): Promise<ServerProfile> {
-    const targetId = patch.id || this.activeProfileId;
+    this.reloadFromDiskIfNeeded();
+    const currentEffectiveId = this.getEffectiveActiveId();
+    const targetId = patch.id || currentEffectiveId;
     let existing = this.profiles.find((p) => p.id === targetId);
     if (!existing) {
       existing = this.profiles[0];
@@ -216,15 +276,14 @@ export class ProfileStore {
     const idx = this.profiles.findIndex((p) => p.id === existing!.id);
     this.profiles[idx] = updated;
 
-    const switched = makeActive && this.activeProfileId !== updated.id;
+    const switched = makeActive && currentEffectiveId !== updated.id;
     if (makeActive) {
-      this.activeProfileId = updated.id;
+      this.windowProfileId = updated.id;
+      this.defaultActiveProfileId = updated.id;
+      await this.workspaceState?.update(WINDOW_PROFILE_STATE_KEY, updated.id);
     }
     this.persist();
 
-    if (this.activeProfileId === updated.id) {
-      await this.applyToVsCodeConfig(updated);
-    }
     if (switched) {
       this.changeEmitter.fire(this.getActiveProfile());
     }
@@ -235,12 +294,13 @@ export class ProfileStore {
    * 导入或更新来自加密分享包的服务器档案：
    * - 若当前仅有 1 个未填写的空白默认档案，则直接覆盖填充；
    * - 若已存在同 IP + 同用户 + 同端口档案，则原地更新；
-   * - 否则新建档案并激活。
+   * - 否则新建档案并在当前窗口激活。
    */
   public async upsertImportedProfile(
     data: Omit<ServerProfile, "id">,
     makeActive = true
   ): Promise<{ profile: ServerProfile; action: "created" | "updated" }> {
+    this.reloadFromDiskIfNeeded();
     const cleanHost = data.sshHost.trim().toLowerCase();
     const cleanUser = (data.sshUser.trim() || "ubuntu").toLowerCase();
     const cleanPort = Number(data.sshPort) || 22;
@@ -289,16 +349,19 @@ export class ProfileStore {
     return { profile: updated, action: "created" };
   }
 
-  /** 切换当前活跃的 VPS 档案 */
+  /** 切换当前窗口使用的 VPS 档案（仅作用于本窗口，不影响其他已打开的 VS Code 窗口） */
   public async switchProfile(profileId: string): Promise<ServerProfile | undefined> {
+    this.reloadFromDiskIfNeeded();
     const target = this.profiles.find((p) => p.id === profileId);
     if (!target) {
       return undefined;
     }
-    const changed = this.activeProfileId !== target.id;
-    this.activeProfileId = target.id;
+    const prevId = this.getEffectiveActiveId();
+    const changed = prevId !== target.id;
+    this.windowProfileId = target.id;
+    this.defaultActiveProfileId = target.id;
+    await this.workspaceState?.update(WINDOW_PROFILE_STATE_KEY, target.id);
     this.persist();
-    await this.applyToVsCodeConfig(target);
     if (changed) {
       this.changeEmitter.fire(this.getActiveProfile());
     }
@@ -309,6 +372,7 @@ export class ProfileStore {
   public async deleteProfile(
     profileId: string
   ): Promise<{ ok: boolean; active: ServerProfile; message: string }> {
+    this.reloadFromDiskIfNeeded();
     if (this.profiles.length <= 1) {
       return {
         ok: false,
@@ -325,16 +389,19 @@ export class ProfileStore {
       };
     }
 
+    const wasWindowActive = this.getEffectiveActiveId() === profileId;
     this.profiles = this.profiles.filter((p) => p.id !== profileId);
-    const wasActive = this.activeProfileId === profileId;
-    if (wasActive) {
-      this.activeProfileId = this.profiles[0].id;
+    if (this.defaultActiveProfileId === profileId) {
+      this.defaultActiveProfileId = this.profiles[0].id;
+    }
+    if (wasWindowActive) {
+      this.windowProfileId = this.profiles[0].id;
+      await this.workspaceState?.update(WINDOW_PROFILE_STATE_KEY, this.windowProfileId);
     }
     this.persist();
 
     const active = this.getActiveProfile();
-    if (wasActive) {
-      await this.applyToVsCodeConfig(active);
+    if (wasWindowActive) {
       this.changeEmitter.fire(active);
     }
     return {
@@ -347,6 +414,7 @@ export class ProfileStore {
   private loadOrBootstrap(): void {
     try {
       if (fs.existsSync(PROFILES_FILE)) {
+        const stat = fs.statSync(PROFILES_FILE);
         const raw = fs.readFileSync(PROFILES_FILE, "utf8");
         const parsed = JSON.parse(raw) as ProfilesFileData;
         if (parsed && Array.isArray(parsed.profiles) && parsed.profiles.length > 0) {
@@ -361,10 +429,11 @@ export class ProfileStore {
               }),
             };
           });
-          this.activeProfileId = parsed.activeProfileId || this.profiles[0].id;
-          if (!this.profiles.some((p) => p.id === this.activeProfileId)) {
-            this.activeProfileId = this.profiles[0].id;
+          this.defaultActiveProfileId = parsed.activeProfileId || this.profiles[0].id;
+          if (!this.profiles.some((p) => p.id === this.defaultActiveProfileId)) {
+            this.defaultActiveProfileId = this.profiles[0].id;
           }
+          this.lastLoadedMtimeMs = stat.mtimeMs;
           return;
         }
       }
@@ -388,32 +457,14 @@ export class ProfileStore {
       model: cfg.model || "",
     };
     this.profiles = [initial];
-    this.activeProfileId = initial.id;
+    this.defaultActiveProfileId = initial.id;
     this.persist();
-  }
-
-  private async applyToVsCodeConfig(profile: ServerProfile): Promise<void> {
-    const engine = normalizeEngineType(profile.engine);
-    await updateBridgeConfigValues({
-      engine,
-      sshHost: profile.sshHost,
-      sshUser: profile.sshUser,
-      sshPort: profile.sshPort,
-      sshKeyPath: profile.sshKeyPath,
-      sshProxy: profile.sshProxy,
-      remotePort: profile.remotePort,
-      remoteClaudePath: resolveRemoteCliPath({
-        engine,
-        remoteClaudePath: profile.remoteClaudePath,
-      }),
-      model: profile.model !== undefined ? profile.model : "",
-    });
   }
 
   private persist(): void {
     const payload: ProfilesFileData = {
       version: 1,
-      activeProfileId: this.activeProfileId,
+      activeProfileId: this.defaultActiveProfileId,
       profiles: this.profiles,
     };
     try {
@@ -421,12 +472,14 @@ export class ProfileStore {
       const tmp = `${PROFILES_FILE}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
       fs.renameSync(tmp, PROFILES_FILE);
+      this.lastLoadedMtimeMs = fs.statSync(PROFILES_FILE).mtimeMs;
     } catch {
       // 忽略写入异常
     }
   }
 
   public dispose(): void {
+    setActiveProfileResolver(() => undefined);
     this.changeEmitter.dispose();
   }
 }

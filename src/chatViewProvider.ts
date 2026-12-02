@@ -498,7 +498,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
       case "setModel": {
         const model = String(msg.model ?? "");
-        await updateModel(model);
         await this.profiles.saveProfile({
           id: this.profiles.getActiveProfile().id,
           model,
