@@ -1224,9 +1224,7 @@ echo "Claude CLI: $(claude --version 2>/dev/null || echo installed)"
 
 echo "[4/5] 注册用户级 DevSpace MCP (127.0.0.1:${opts.remotePort}) 与加速网关..."
 claude mcp remove devspace -s user >/dev/null 2>&1 || true
-claude mcp add --scope user --transport http devspace "http://127.0.0.1:${opts.remotePort}/mcp"
-claude mcp remove ddn-fast -s user >/dev/null 2>&1 || true
-claude mcp add --scope user --transport http ddn-fast "http://127.0.0.1:${opts.remotePort + 10000}/mcp/ddn-fast" || true`;
+claude mcp add --scope user --transport http devspace "http://127.0.0.1:${opts.remotePort}/mcp"`;
 
   return `#!/usr/bin/env bash
 set -euo pipefail

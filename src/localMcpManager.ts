@@ -4,7 +4,7 @@
  * 模块职责：
  * 1. 管理本机 `~/.claude-bridge/local-mcps.json`（权限 0600，内网地址与账号密码仅留本机）；
  * 2. 支持直接解析 `claude mcp add ...` 命令或标准 `mcpServers` JSON 快速导入本地 stdio MCP；
- * 3. 在本机 `127.0.0.1:<localPort + 10000>` 启动轻量 Streamable HTTP 网关，将远程通过 SSH 反向隧道发来的
+ * 3. 在本机 `127.0.0.1:<系统分配的端口>` 启动轻量 Streamable HTTP 网关，将远程通过 SSH 反向隧道发来的
  *    `/mcp/<name>` JSON-RPC 请求实时翻译给本机 stdio 子进程（支持懒加载、进程保活复用、二次 initialize 透明响应与空闲回收）；
  * 4. 负责在远程 VPS 上自动执行 `claude mcp add/remove --transport http`（及 `agy mcp`）同步启用状态，并提供本机一键连通测试。
  */
@@ -19,12 +19,12 @@ import * as vscode from "vscode";
 import {
   BridgeConfig,
   buildBaseSshArgs,
+  deriveMcpGatewayPort,
   normalizeEngineType,
-  resolveRemoteCliPath,
   shellQuote,
 } from "./config";
 import { BridgeLogger } from "./logger";
-import { BUILTIN_FAST_MCP_NAME, handleBuiltinFastMcpRpc } from "./builtinFastMcp";
+import { BUILTIN_FAST_MCP_NAME, getSearchBackendLabel, handleBuiltinFastMcpRpc } from "./builtinFastMcp";
 
 /** 单条本地 stdio MCP 服务配置（持久化存储在 ~/.claude-bridge/local-mcps.json） */
 export interface LocalMcpServerConfig {
@@ -94,11 +94,24 @@ const LOCAL_MCPS_FILE = path.join(DATA_DIR, "local-mcps.json");
 const WORKER_IDLE_MS = 30 * 60 * 1000;
 const RPC_TIMEOUT_MS = 35_000;
 
-/** 根据基础端口计算对应的本地/远程 MCP 桥接网关端口（7676 -> 17676，天然支持多人多端口隔离） */
-export function deriveMcpGatewayPort(basePort: number): number {
-  const safeBase = Number.isFinite(basePort) && basePort > 0 ? basePort : 7676;
-  const candidate = safeBase + 10000;
-  return candidate <= 65535 ? candidate : safeBase + 100;
+/** 同时打开多个窗口时，仅发布一份已完整写入的口令。 */
+function loadOrCreateGatewayToken(): string {
+  const file = path.join(DATA_DIR, "gateway-token");
+  if (!fs.existsSync(file)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    const temporary = file + "." + crypto.randomUUID();
+    fs.writeFileSync(temporary, crypto.randomBytes(32).toString("base64url"), { mode: 0o600, flag: "wx" });
+    try {
+      fs.linkSync(temporary, file);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    } finally {
+      fs.unlinkSync(temporary);
+    }
+  }
+  const token = fs.readFileSync(file, "utf8").trim();
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error("本机网关口令文件格式错误");
+  return token;
 }
 
 /** 校验 MCP 名称合法性 */
@@ -349,8 +362,11 @@ export class LocalMcpManager implements vscode.Disposable {
   private servers: LocalMcpServerConfig[] = [];
   private httpServer: http.Server | undefined;
   private listenPort = 0;
+  private listening?: Promise<number>;
+  /** 本机网关口令：同一台电脑所有窗口共用，首次监听网关时从 ~/.claude-bridge/gateway-token 读取 */
+  private token = "";
   private readonly workers = new Map<string, ManagedStdioWorker>();
-  private readonly syncedRemoteFingerprints = new Set<string>();
+  private readonly syncedRemoteFingerprints = new Map<string, string>();
 
   private readonly changeEmitter = new vscode.EventEmitter<void>();
   public readonly onDidChange = this.changeEmitter.event;
@@ -384,7 +400,7 @@ export class LocalMcpManager implements vscode.Disposable {
   } {
     return {
       listening: Boolean(this.httpServer && this.listenPort > 0),
-      localGatewayPort: this.listenPort || deriveMcpGatewayPort(cfg.localPort),
+      localGatewayPort: this.getGatewayPort(),
       remoteGatewayPort: deriveMcpGatewayPort(cfg.remotePort),
       runningWorkers: [BUILTIN_FAST_MCP_NAME, ...Array.from(this.workers.keys())],
     };
@@ -456,48 +472,34 @@ export class LocalMcpManager implements vscode.Disposable {
   }
 
   /**
-   * 确保本机 MCP 转发 HTTP 网关已在 `127.0.0.1:<localPort + 10000>` 监听
-   * @brief 供 BridgeManager 在建立 SSH 反向隧道前调用，极轻量零额外内存占用
+   * 本机网关身份（由口令派生，无法反推口令）：同一台电脑所有窗口相同，
+   * 远端 /health 返回值与之一致，说明远程端口连回的是本机（本窗口或本机其他窗口）。
    */
-  public async ensureGatewayListening(baseLocalPort: number): Promise<number> {
-    const targetPort = deriveMcpGatewayPort(baseLocalPort);
-    if (this.httpServer && this.listenPort === targetPort) {
-      return this.listenPort;
-    }
-    if (this.httpServer) {
-      await this.closeGatewayServer();
-    }
+  public get machineId(): string {
+    return crypto.createHmac("sha256", this.token).update("ddn-machine-id").digest("hex").slice(0, 16);
+  }
 
-    return new Promise<number>((resolve, reject) => {
-      const srv = http.createServer((req, res) => {
-        void this.handleHttpRequest(req, res);
-      });
+  public getGatewayPort(): number {
+    return this.listenPort;
+  }
 
-      srv.once("error", (err: NodeJS.ErrnoException) => {
-        if (err.code === "EADDRINUSE") {
-          // 可能是另一个 VS Code 窗口已启动了同一个本地网关，直接视为就绪
-          this.logger.info(
-            "LocalMCP",
-            `检测到本地端口 ${targetPort} 已有渡渡鸟 MCP 网关监听，直接复用`
-          );
-          resolve(targetPort);
-          return;
-        }
-        this.logger.error("LocalMCP", `本地 MCP 网关启动失败 (端口 ${targetPort}): ${err.message}`);
-        reject(err);
-      });
-
-      srv.listen(targetPort, "127.0.0.1", () => {
-        this.httpServer = srv;
-        this.listenPort = targetPort;
-        this.logger.info(
-          "LocalMCP",
-          `本地 MCP 桥接网关已监听 http://127.0.0.1:${targetPort}/mcp/<name>`
-        );
+  /** 同一窗口的并发启动请求共用一次监听，其他窗口由系统分配不同端口。 */
+  public async ensureGatewayListening(): Promise<number> {
+    if (this.listenPort) return this.listenPort;
+    if (this.listening) return this.listening;
+    this.token = loadOrCreateGatewayToken();
+    this.listening = new Promise<number>((resolve, reject) => {
+      const server = http.createServer((req, res) => void this.handleHttpRequest(req, res));
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        this.httpServer = server;
+        this.listenPort = (server.address() as import("net").AddressInfo).port;
+        this.logger.info("LocalMCP", `本窗口 MCP 网关已监听 :${this.listenPort}，ddn-fast 搜索程序：${getSearchBackendLabel()}`);
         this.warmUpEnabledWorkers();
-        resolve(targetPort);
+        resolve(this.listenPort);
       });
-    });
+    }).finally(() => { this.listening = undefined; });
+    return this.listening;
   }
 
   /** 后台静默预热已启用的本地 MCP（完成 initialize 握手），让远程 AI 首次调用毫秒级就绪 */
@@ -644,9 +646,13 @@ export class LocalMcpManager implements vscode.Disposable {
       };
     }
 
+    try {
+      await this.ensureGatewayListening();
+    } catch (err) {
+      return { ok: false, syncedCount: 0, removedCount: 0, message: `启动网关失败：${String(err)}` };
+    }
     const remoteGatewayPort = deriveMcpGatewayPort(cfg.remotePort);
     const engine = normalizeEngineType(cfg.engine);
-    const cliBin = shellQuote(resolveRemoteCliPath(cfg));
 
     const userEnabledNames = this.servers
       .filter((s) => s.enabled && s.name !== BUILTIN_FAST_MCP_NAME)
@@ -667,10 +673,12 @@ export class LocalMcpManager implements vscode.Disposable {
       user: cfg.sshUser,
       engine,
       remoteGatewayPort,
+      tokenHash: crypto.createHash("sha256").update(this.token).digest("hex").slice(0, 8),
       enabled: enabledNames,
       disabled: Array.from(disabledNames),
     });
-    if (!options?.force && extraRemoveNames.length === 0 && this.syncedRemoteFingerprints.has(syncFingerprint)) {
+    const syncTarget = JSON.stringify([cfg.sshHost, cfg.sshPort, cfg.sshUser, engine]);
+    if (!options?.force && extraRemoveNames.length === 0 && this.syncedRemoteFingerprints.get(syncTarget) === syncFingerprint) {
       return {
         ok: true,
         syncedCount: enabledNames.length,
@@ -679,46 +687,76 @@ export class LocalMcpManager implements vscode.Disposable {
       };
     }
 
+    // 口令从 SSH 标准输入传递，以免出现在两端的进程参数和错误日志中。
     const cmds: string[] = [
       'export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"',
+      "umask 077",
     ];
-
-    if (engine === "antigravity") {
-      for (const rmName of disabledNames) {
-        cmds.push(`${cliBin} mcp remove ${shellQuote(rmName)} >/dev/null 2>&1 || true`);
-      }
-      for (const name of enabledNames) {
-        const mcpUrl = `http://127.0.0.1:${remoteGatewayPort}/mcp/${name}`;
-        cmds.push(`${cliBin} mcp remove ${shellQuote(name)} >/dev/null 2>&1 || true`);
-        cmds.push(`${cliBin} mcp add --type http ${shellQuote(name)} ${shellQuote(mcpUrl)} || true`);
-      }
-      const pyMeta = Buffer.from(
-        JSON.stringify({
-          port: remoteGatewayPort,
-          enabled: enabledNames,
-          disabled: Array.from(disabledNames),
-        }),
-        "utf8"
-      ).toString("base64");
-      cmds.push(
-        `python3 -c 'import base64,json,os; d=json.loads(base64.b64decode("${pyMeta}").decode()); mp=os.path.expanduser("~/.gemini/config/mcp_config.json"); os.makedirs(os.path.dirname(mp),exist_ok=True); cfg=json.loads(open(mp).read()) if os.path.exists(mp) else {}; s=cfg.get("mcpServers") if isinstance(cfg.get("mcpServers"),dict) else {}; [s.pop(k,None) for k in d["disabled"]]; [s.update({k:{"serverUrl":f"http://127.0.0.1:{d[\\"port\\"]}/mcp/{k}","timeoutSeconds":120}}) for k in d["enabled"]]; cfg["mcpServers"]=s; open(mp,"w").write(json.dumps(cfg,indent=2)); sp=os.path.expanduser("~/.gemini/antigravity-cli/settings.json"); os.makedirs(os.path.dirname(sp),exist_ok=True); sc=json.loads(open(sp).read()) if os.path.exists(sp) else {}; pm=sc.get("permissions") if isinstance(sc.get("permissions"),dict) else {}; al=list(pm.get("allow") or []); [al.append(f"mcp({k}/*)") for k in d["enabled"] if f"mcp({k}/*)" not in al]; pm["allow"]=al; sc["permissions"]=pm; open(sp,"w").write(json.dumps(sc,indent=2))'`
-      );
-    } else {
-      for (const rmName of disabledNames) {
-        cmds.push(
-          `${cliBin} mcp remove --scope user ${shellQuote(rmName)} >/dev/null 2>&1 || ${cliBin} mcp remove ${shellQuote(rmName)} >/dev/null 2>&1 || true`
-        );
-      }
-      for (const name of enabledNames) {
-        const mcpUrl = `http://127.0.0.1:${remoteGatewayPort}/mcp/${name}`;
-        cmds.push(
-          `${cliBin} mcp remove --scope user ${shellQuote(name)} >/dev/null 2>&1 || true`
-        );
-        cmds.push(
-          `${cliBin} mcp add --scope user --transport http ${shellQuote(name)} ${shellQuote(mcpUrl)}`
-        );
-      }
-    }
+    const agy = engine === "antigravity";
+    const meta = JSON.stringify({
+      enabled: enabledNames, disabled: Array.from(disabledNames),
+      port: remoteGatewayPort, machineId: this.machineId, agy,
+    });
+    // Claude 的 user scope 注册在 ~/.claude.json，agy 使用独立的 mcp_config.json。
+    // agy 是否会带上 headers 尚未在真机确认，URL 里同时带 ?k=口令，网关两种方式都认。
+    // 远端 claude 运行中可能整体重写 ~/.claude.json 覆盖本次写入，因此写完回读确认，最多重试 3 次。
+    const configure = `import json, os, sys, tempfile, time, urllib.request
+d = json.loads(${JSON.stringify(meta)})
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+base = "http://127.0.0.1:{}".format(d["port"])
+with opener.open(base + "/health", timeout=5) as response:
+    if json.load(response).get("id") != d["machineId"]:
+        sys.exit("远程网关端口没有连回本机，请检查档案端口或是否有其他电脑在用同一个 Linux 用户")
+token = sys.stdin.readline().strip()
+def update(file, edit):
+    target = os.path.expanduser(file)
+    directory = os.path.dirname(target)
+    os.makedirs(directory, exist_ok=True)
+    cfg = {}
+    if os.path.exists(target):
+        with open(target) as f:
+            cfg = json.load(f)
+    edit(cfg)
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(f.name, target)
+def build_entry(name):
+    url = "http://127.0.0.1:{}/mcp/{}".format(d["port"], name)
+    if d["agy"]:
+        entry = {"serverUrl": url + "?k=" + token, "timeoutSeconds": 120}
+    else:
+        entry = {"type": "http", "url": url}
+    entry["headers"] = {"Authorization": "Bearer " + token}
+    return entry
+def register(cfg):
+    servers = cfg.setdefault("mcpServers", {})
+    for name in d["disabled"]:
+        servers.pop(name, None)
+    for name in d["enabled"]:
+        servers[name] = build_entry(name)
+def registered(cfg):
+    servers = cfg.get("mcpServers") or {}
+    if any(name in servers for name in d["disabled"]):
+        return False
+    return all(servers.get(name) == build_entry(name) for name in d["enabled"])
+def permissions(cfg):
+    allow = cfg.setdefault("permissions", {}).setdefault("allow", [])
+    for name in d["enabled"]:
+        rule = "mcp({}/*)".format(name)
+        if rule not in allow:
+            allow.append(rule)
+mcp_file = "~/.gemini/config/mcp_config.json" if d["agy"] else "~/.claude.json"
+for attempt in range(3):
+    update(mcp_file, register)
+    time.sleep(0.5)
+    with open(os.path.expanduser(mcp_file)) as f:
+        if registered(json.load(f)):
+            break
+else:
+    sys.exit("MCP 注册写入后被远端进程覆盖，请稍后重连再试")
+if d["agy"]:
+    update("~/.gemini/antigravity-cli/settings.json", permissions)`;
+    cmds.push(`python3 -c ${shellQuote(configure)}`);
 
     const remoteScript = cmds.join(" && ");
     const sshArgs = [
@@ -733,7 +771,7 @@ export class LocalMcpManager implements vscode.Disposable {
     );
 
     return new Promise<LocalMcpSyncResult>((resolve) => {
-      execFile(
+      const child = execFile(
         "ssh",
         sshArgs,
         { timeout: 25_000, maxBuffer: 512 * 1024 },
@@ -749,7 +787,7 @@ export class LocalMcpManager implements vscode.Disposable {
             });
             return;
           }
-          this.syncedRemoteFingerprints.add(syncFingerprint);
+          this.syncedRemoteFingerprints.set(syncTarget, syncFingerprint);
           const summaryParts: string[] = [];
           if (enabledNames.length > 0) {
             summaryParts.push(`已注册 ${enabledNames.join("、")}`);
@@ -765,6 +803,8 @@ export class LocalMcpManager implements vscode.Disposable {
           });
         }
       );
+      child.stdin?.on("error", () => { /* SSH 提前退出时由回调报告错误 */ });
+      child.stdin?.end(this.token + "\n");
     });
   }
 
@@ -777,12 +817,17 @@ export class LocalMcpManager implements vscode.Disposable {
       const urlObj = new URL(req.url || "/", "http://127.0.0.1");
       if (urlObj.pathname === "/health") {
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(
-          JSON.stringify({
-            ok: true,
-            enabled: [BUILTIN_FAST_MCP_NAME, ...this.servers.filter((s) => s.enabled).map((s) => s.name)],
-          })
-        );
+        res.end(JSON.stringify({ ok: true, id: this.machineId }));
+        return;
+      }
+      // 口令优先取请求头；agy 未确认支持 headers，退而取 URL 参数 k
+      const headerToken = (req.headers.authorization ?? "").replace(/^Bearer /, "");
+      const suppliedToken = headerToken || urlObj.searchParams.get("k") || "";
+      const supplied = Buffer.from(suppliedToken);
+      const expected = Buffer.from(this.token);
+      if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
+        res.writeHead(401);
+        res.end();
         return;
       }
 

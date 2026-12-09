@@ -22,17 +22,84 @@ import {
   SHARED_HANDOFF_STRUCTURE_SPEC,
 } from "./types";
 
-/** Antigravity CLI 常用模型预选项（与 agy models 输出一致） */
+/** Antigravity CLI 常用模型预选项（基础模型名与思考强度分离，发送时按 agy models 精确映射） */
 export const ANTIGRAVITY_PRESET_MODELS: EngineModelOption[] = [
   { value: "", short: "Default", title: "Default", desc: "跟随远程 Antigravity 默认配置" },
-  { value: "gemini-4-neon-high", short: "gemini-4-neon-high", title: "Gemini 4 Neon (High)", desc: "旗舰高强度推理与复杂设计" },
-  { value: "gemini-4-carbon-medium", short: "gemini-4-carbon-medium", title: "Gemini 4 Carbon (Medium)", desc: "日常开发均衡推荐" },
-  { value: "gemini-4-hydrogen-high", short: "gemini-4-hydrogen-high", title: "Gemini 4 Hydrogen (High)", desc: "高强度代码分析与排错" },
-  { value: "gemini-3.8-flash-medium", short: "gemini-3.8-flash-medium", title: "Gemini 3.8 Flash (Medium)", desc: "极速轻量问答与总结" },
-  { value: "claude-opus-5-5-high", short: "claude-opus-5-5-high", title: "Claude Opus 5.5 (High)", desc: "Antigravity 内置 Claude 旗舰" },
-  { value: "claude-sonnet-5-5-high", short: "claude-sonnet-5-5-high", title: "Claude Sonnet 5.5 (High)", desc: "Antigravity 内置 Claude 均衡" },
-  { value: "gpt-oss-120b-medium", short: "gpt-oss-120b-medium", title: "GPT-OSS 120B (Medium)", desc: "开源大模型备选" },
+  {
+    value: "gemini-4-neon",
+    short: "gemini-4-neon",
+    title: "Gemini 4 Neon",
+    desc: "旗舰推理与复杂设计（默认 High）",
+    supportedEfforts: ["low", "medium", "high", "xhigh"],
+  },
+  {
+    value: "gemini-4-carbon",
+    short: "gemini-4-carbon",
+    title: "Gemini 4 Carbon",
+    desc: "日常开发均衡推荐（默认 Medium）",
+    supportedEfforts: ["low", "medium", "high"],
+  },
+  {
+    value: "gemini-4-hydrogen",
+    short: "gemini-4-hydrogen",
+    title: "Gemini 4 Hydrogen",
+    desc: "高强度代码分析与排错（默认 High）",
+    supportedEfforts: ["low", "medium", "high", "xhigh"],
+  },
+  {
+    value: "gemini-pro-orchestrator-neon",
+    short: "orchestrator-neon",
+    title: "Orchestrator (Neon)",
+    desc: "自动编排模式 · Neon（固定档位）",
+    supportedEfforts: [],
+  },
+  {
+    value: "gemini-pro-orchestrator",
+    short: "orchestrator",
+    title: "Orchestrator (Carbon)",
+    desc: "自动编排模式 · Carbon（固定档位）",
+    supportedEfforts: [],
+  },
+  {
+    value: "gemini-pro-orchestrator-argon",
+    short: "orchestrator-argon",
+    title: "Orchestrator (Argon)",
+    desc: "自动编排模式 · Argon（固定档位）",
+    supportedEfforts: [],
+  },
+  {
+    value: "claude-opus-5-5",
+    short: "claude-opus-5-5",
+    title: "Claude Opus 5.5",
+    desc: "Antigravity 内置 Claude 旗舰（默认 High）",
+    supportedEfforts: ["low", "medium", "high"],
+  },
+  {
+    value: "claude-sonnet-5-5",
+    short: "claude-sonnet-5-5",
+    title: "Claude Sonnet 5.5",
+    desc: "Antigravity 内置 Claude 均衡（默认 High）",
+    supportedEfforts: ["low", "medium", "high"],
+  },
 ];
+
+/** 支持多档思考强度的 Antigravity 基础模型规格表（对应 `agy models` 输出） */
+const AGY_TIERED_MODELS: Record<string, { efforts: string[]; defaultEffort: string }> = {
+  "gemini-4-neon": { efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high" },
+  "gemini-4-carbon": { efforts: ["low", "medium", "high"], defaultEffort: "medium" },
+  "gemini-4-hydrogen": { efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high" },
+  "claude-opus-5-5": { efforts: ["low", "medium", "high"], defaultEffort: "high" },
+  "claude-sonnet-5-5": { efforts: ["low", "medium", "high"], defaultEffort: "high" },
+};
+
+/** 固定档位模型（不支持 --effort 参数） */
+const AGY_FIXED_MODELS = new Set<string>([
+  "gemini-pro-orchestrator-neon",
+  "gemini-pro-orchestrator",
+  "gemini-pro-orchestrator-argon",
+]);
+
+const AGY_EFFORT_SUFFIX_RE = /^(.+)-(low|medium|high|xhigh|max)$/i;
 
 const AGY_TOOL_LABEL_MAP: Record<string, string> = {
   batch_read: "极速批量读文件",
@@ -309,10 +376,8 @@ export class AntigravityEngine implements IAgentEngine {
         return { ok: false, reason: "当前会话尚未建立远程对话记录，无法压缩记忆。" };
       }
       const args = ["--conversation", shellQuote(options.claudeSessionId)];
-      const safeModel = resolveAgyModelSlug(cfg.model);
-      if (safeModel) {
-        args.push("--model", shellQuote(safeModel));
-      }
+      const resolvedModelArgs = buildAgyModelAndEffortArgs(cfg.model, cfg.effort);
+      args.push(...resolvedModelArgs.cliArgs);
       const warmPrompt = [
         "请为即将新开的轻量对话压缩整理一份高质量的中文记忆摘要。",
         SHARED_HANDOFF_STRUCTURE_SPEC,
@@ -330,9 +395,9 @@ export class AntigravityEngine implements IAgentEngine {
     ].join("\n\n");
 
     const res = await runSummaryOnce(
-      ["--model", shellQuote("gemini-3.8-flash-medium")],
+      ["--model", shellQuote("gemini-4-carbon-low")],
       coldPrompt,
-      "缓存已过期，采用轻量 Flash 模型脱壳压缩记忆..."
+      "缓存已过期，采用轻量 Carbon 模型脱壳压缩记忆..."
     );
     if (
       !res.ok &&
@@ -343,7 +408,7 @@ export class AntigravityEngine implements IAgentEngine {
       return runSummaryOnce(
         [],
         coldPrompt,
-        "Flash 模型不可用，回退默认模型继续轻量脱壳压缩记忆..."
+        "轻量模型不可用，回退默认模型继续脱壳压缩记忆..."
       );
     }
     return res;
@@ -408,14 +473,9 @@ export class AntigravityEngine implements IAgentEngine {
       agyArgs.push("--settings", shellQuote(devspaceOnlySettings));
     }
 
-    const safeModel = resolveAgyModelSlug(cfg.model);
-    if (safeModel) {
-      agyArgs.push("--model", shellQuote(safeModel));
-    }
-
-    if (cfg.effort) {
-      agyArgs.push("--effort", shellQuote(cfg.effort));
-    }
+    const resolvedModelArgs = buildAgyModelAndEffortArgs(cfg.model, cfg.effort);
+    const safeModel = resolvedModelArgs.model || "";
+    agyArgs.push(...resolvedModelArgs.cliArgs);
 
     if (claudeSessionId) {
       agyArgs.push("--conversation", shellQuote(claudeSessionId));
@@ -444,6 +504,7 @@ export class AntigravityEngine implements IAgentEngine {
     let stdoutBuffer = "";
     let stderrText = "";
     let sawToolSinceLastText = false;
+    let sawStepUsage = false;
 
     const uploadImagesToRemote = async (): Promise<string[]> => {
       if (!hasImages || !images) {
@@ -618,6 +679,7 @@ export class AntigravityEngine implements IAgentEngine {
           const cacheRead = Number(usageObj.cache_read_tokens ?? 0);
           const totalCtx = inTok + cacheRead;
           if (totalCtx > 0) {
+            sawStepUsage = true;
             const activeModel = assistantMsg.meta?.model || safeModel || cfg.model;
             callbacks.onQuota({
               lastContextTokens: totalCtx,
@@ -661,8 +723,12 @@ export class AntigravityEngine implements IAgentEngine {
           isError,
         };
 
+        // result.usage 是整轮所有工具步数的累计总消耗，不能覆盖单步上下文大小；
+        // 仅在单步纯对话且未收到 step_update.usage 时兜底使用
         const usageObj = res.usage as Record<string, unknown> | undefined;
-        if (usageObj && callbacks.onQuota) {
+        const numTurns = Number(res.num_turns ?? 1);
+        const hasToolSteps = Boolean(assistantMsg.tools && assistantMsg.tools.length > 0);
+        if (!sawStepUsage && numTurns <= 1 && !hasToolSteps && usageObj && callbacks.onQuota) {
           const inTok = Number(usageObj.input_tokens ?? 0);
           const cacheRead = Number(usageObj.cache_read_tokens ?? 0);
           const totalCtx = inTok + cacheRead;
@@ -764,22 +830,119 @@ export class AntigravityEngine implements IAgentEngine {
   }
 }
 
-/** 避免把 Claude Code 专属模型名（如 claude-fable-5-2[1m]）原样传给 agy 导致报错 */
-function resolveAgyModelSlug(rawModel?: string): string {
+/**
+ * 将历史带档位后缀的预置模型名（如 gemini-4-neon-high）归一化为基础模型名（gemini-4-neon），
+ * 便于界面模型选择与思考强度解耦显示；非预置自定义模型保持原样。
+ */
+export function normalizeAgyBaseModel(rawModel?: string): string {
   const m = (rawModel || "").trim();
   if (!m) {
     return "";
   }
-  if (m === "claude-opus-5-5") {
-    return "claude-opus-5-5-high";
-  }
-  if (m === "claude-sonnet-5-5") {
-    return "claude-sonnet-5-5-high";
-  }
-  if (/^claude-(fable|haiku)/i.test(m) || m === "sonnet" || m === "opus" || m === "haiku") {
-    return "";
+  const match = AGY_EFFORT_SUFFIX_RE.exec(m);
+  if (match && AGY_TIERED_MODELS[match[1]]) {
+    return match[1];
   }
   return m;
+}
+
+/** 将期望的思考强度就近对齐到该模型实际支持的档位列表 */
+function clampEffortToSupported(effort: string, supported: string[], fallback: string): string {
+  if (supported.includes(effort)) {
+    return effort;
+  }
+  const order = ["low", "medium", "high", "xhigh", "max"];
+  const idx = order.indexOf(effort);
+  if (idx >= 0) {
+    for (let i = idx - 1; i >= 0; i--) {
+      if (supported.includes(order[i])) {
+        return order[i];
+      }
+    }
+    for (let i = idx + 1; i < order.length; i++) {
+      if (supported.includes(order[i])) {
+        return order[i];
+      }
+    }
+  }
+  return fallback;
+}
+
+/**
+ * 统一解析 Antigravity CLI 的 `--model` 与 `--effort` 参数：
+ * 1. 过滤 Claude Code 专属模型名，避免切引擎后原样传给 agy 报错；
+ * 2. 对支持多档强度的模型直接拼成 `agy models` 中的精确带后缀模型名，不再同时传 `--effort`，彻底杜绝冲突；
+ * 3. 对固定档位模型（Orchestrator）只传 `--model`，忽略 `--effort`；
+ * 4. 兼容旧档案中已保存的带后缀模型名（如 `gemini-4-neon-high`）。
+ */
+export function buildAgyModelAndEffortArgs(
+  rawModel?: string,
+  rawEffort?: string
+): { model?: string; effort?: string; cliArgs: string[] } {
+  const rawM = (rawModel || "").trim();
+  const eff = (rawEffort || "").trim().toLowerCase();
+
+  // 忽略 Claude Code 专属模型名
+  const m =
+    !rawM || /^claude-(fable|haiku)/i.test(rawM) || rawM === "sonnet" || rawM === "opus" || rawM === "haiku"
+      ? ""
+      : rawM;
+
+  // 未指定模型：跟随远程默认，仅透传 --effort
+  if (!m) {
+    if (eff) {
+      const normalizedEff = eff === "max" ? "xhigh" : eff;
+      return {
+        effort: normalizedEff,
+        cliArgs: ["--effort", shellQuote(normalizedEff)],
+      };
+    }
+    return { cliArgs: [] };
+  }
+
+  // 固定档位模型（如 Orchestrator）：不支持 --effort
+  if (AGY_FIXED_MODELS.has(m)) {
+    return {
+      model: m,
+      cliArgs: ["--model", shellQuote(m)],
+    };
+  }
+
+  // 预置多档位模型（含基础名与历史带后缀名）
+  const suffixMatch = AGY_EFFORT_SUFFIX_RE.exec(m);
+  const candidateBase = suffixMatch ? suffixMatch[1] : m;
+  const embeddedEffort = suffixMatch ? suffixMatch[2].toLowerCase() : "";
+  const spec = AGY_TIERED_MODELS[candidateBase];
+
+  if (spec) {
+    const requestedEffort = eff || embeddedEffort || spec.defaultEffort;
+    const finalEffort = clampEffortToSupported(requestedEffort, spec.efforts, spec.defaultEffort);
+    const finalModel = `${candidateBase}-${finalEffort}`;
+    return {
+      model: finalModel,
+      cliArgs: ["--model", shellQuote(finalModel)],
+    };
+  }
+
+  // 自定义模型名：若已带档位后缀且用户改了思考强度，直接替换后缀避免与 --effort 冲突
+  if (suffixMatch) {
+    const finalModel = eff ? `${suffixMatch[1]}-${eff}` : m;
+    return {
+      model: finalModel,
+      cliArgs: ["--model", shellQuote(finalModel)],
+    };
+  }
+
+  // 无后缀自定义模型：同时透传 --model 与可选 --effort
+  const cliArgs = ["--model", shellQuote(m)];
+  if (eff) {
+    cliArgs.push("--effort", shellQuote(eff));
+  }
+  return {
+    model: m,
+    effort: eff || undefined,
+    cliArgs,
+  };
 }
 
 /** 估算 Antigravity 对应模型的上下文窗口上限 */

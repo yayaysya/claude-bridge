@@ -1,7 +1,7 @@
 import * as path from "path";
 import * as vscode from "vscode";
 import { BridgeManager, BridgeState } from "./bridgeManager";
-import { ChatViewProvider } from "./chatViewProvider";
+import { ChatViewProvider, CodeReviewInput } from "./chatViewProvider";
 import { ClaudeClient } from "./claudeClient";
 import { getBridgeConfig, setExtensionRootPath } from "./config";
 import { ContextAttachment, SessionStore } from "./sessionStore";
@@ -136,8 +136,135 @@ export function activate(context: vscode.ExtensionContext): void {
       initialTab,
     });
 
+  // 代码编辑器就地批注控制器：仅通过右键命令按需在选中代码下方弹出输入框，不在行号槽常驻 + 号
+  const codeReviewController = vscode.comments.createCommentController(
+    "duduniao-code-review",
+    "渡渡鸟代码批注"
+  );
+  codeReviewController.options = {
+    prompt: "写下针对这段代码的疑问或修改意见… (Enter 加入批注，Shift+Enter 换行，Esc 取消)",
+    placeHolder: "写下针对这段代码的疑问或修改意见… (Enter 加入批注，Shift+Enter 换行)",
+  };
+  const draftCodeAnnotations = new Map<
+    vscode.CommentThread,
+    Omit<CodeReviewInput, "comment">
+  >();
+  let activeDraftThread: vscode.CommentThread | undefined;
+  context.subscriptions.push(codeReviewController, {
+    dispose: () => {
+      for (const thread of draftCodeAnnotations.keys()) {
+        thread.dispose();
+      }
+      draftCodeAnnotations.clear();
+      activeDraftThread = undefined;
+    },
+  });
+
   // 注册全部插件命令
   context.subscriptions.push(
+    vscode.commands.registerCommand("claudeBridge.annotateSelection", () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor) {
+        vscode.window.showInformationMessage("请先打开一个代码文件。");
+        return;
+      }
+
+      // 清理上一次未提交的临时批注框，避免编辑器里残留多个输入框
+      for (const oldThread of draftCodeAnnotations.keys()) {
+        oldThread.dispose();
+      }
+      draftCodeAnnotations.clear();
+      activeDraftThread = undefined;
+
+      const selection = editor.selection;
+      let range: vscode.Range;
+      if (selection.isEmpty) {
+        range = editor.document.lineAt(selection.active.line).range;
+      } else {
+        range = new vscode.Range(selection.start, selection.end);
+      }
+
+      const startLine = range.start.line + 1;
+      let endLine = range.end.line + 1;
+      if (!selection.isEmpty && range.end.character === 0 && endLine > startLine) {
+        endLine -= 1;
+      }
+
+      let quote = editor.document.getText(range).replace(/\r\n/g, "\n").trim();
+      if (!quote) {
+        quote = editor.document.lineAt(range.start.line).text.trim();
+      }
+      if (!quote) {
+        vscode.window.showInformationMessage("当前行是空行，请选中要批注的代码。");
+        return;
+      }
+
+      const filePath = editor.document.uri.fsPath;
+      const relPath = vscode.workspace.asRelativePath(editor.document.uri, false);
+      const lineLabel = startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`;
+
+      const thread = codeReviewController.createCommentThread(editor.document.uri, range, []);
+      thread.canReply = true;
+      thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
+      thread.label = `渡渡鸟批注 · ${path.basename(filePath)}:${lineLabel}`;
+
+      draftCodeAnnotations.set(thread, {
+        filePath,
+        relPath,
+        startLine,
+        endLine,
+        languageId: editor.document.languageId,
+        quote,
+      });
+      activeDraftThread = thread;
+
+      // 等 VS Code 挂载完行内批注框后，自动把光标聚焦到批注输入框，直接打字即可
+      setTimeout(() => {
+        if (activeDraftThread === thread) {
+          void vscode.commands.executeCommand("editor.action.nextCommentThreadAction");
+        }
+      }, 80);
+    }),
+
+    vscode.commands.registerCommand(
+      "claudeBridge.submitCodeAnnotation",
+      async (reply?: vscode.CommentReply) => {
+        if (!reply || !reply.thread) {
+          return;
+        }
+        const draft = draftCodeAnnotations.get(reply.thread);
+        draftCodeAnnotations.delete(reply.thread);
+        if (activeDraftThread === reply.thread) {
+          activeDraftThread = undefined;
+        }
+        reply.thread.dispose();
+        if (!draft) {
+          return;
+        }
+        await chatProvider.addCodeReview({
+          ...draft,
+          comment: (reply.text ?? "").trim(),
+        });
+        vscode.window.setStatusBarMessage("$(comment) 已加入渡渡鸟待发送批注", 2500);
+      }
+    ),
+
+    vscode.commands.registerCommand(
+      "claudeBridge.cancelCodeAnnotation",
+      (arg?: vscode.CommentReply | vscode.CommentThread) => {
+        const thread = (arg && "thread" in arg ? arg.thread : arg) ?? activeDraftThread;
+        if (!thread) {
+          return;
+        }
+        draftCodeAnnotations.delete(thread);
+        if (activeDraftThread === thread) {
+          activeDraftThread = undefined;
+        }
+        thread.dispose();
+        void vscode.commands.executeCommand("workbench.action.focusActiveEditorGroup");
+      }
+    ),
+
     vscode.commands.registerCommand("claudeBridge.connect", async () => {
       const ok = await bridgeManager?.connect(true);
       if (ok) {
@@ -303,7 +430,7 @@ export function activate(context: vscode.ExtensionContext): void {
         },
         {
           label: "$(debug-disconnect) 断开连接",
-          description: "停止本插件拉起的隧道与 DevSpace",
+          description: "断开本窗口隧道，保留本机 DevSpace",
           action: "disconnect",
         },
       ];

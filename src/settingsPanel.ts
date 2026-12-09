@@ -999,7 +999,7 @@ export class SettingsPanel {
           }
           const names = parsed.servers.map((s) => s.name).join("、");
           const cfg = getBridgeConfig();
-          await this.localMcps.ensureGatewayListening(cfg.localPort);
+          await this.localMcps.ensureGatewayListening();
           let suffix = "（已保存至本机配置）";
           if (cfg.sshHost && cfg.sshKeyPath) {
             // 若旧隧道未映射网关端口，自动升级为双端口隧道
@@ -1051,7 +1051,7 @@ export class SettingsPanel {
             cwd: typeof raw.cwd === "string" ? raw.cwd : undefined,
           });
           const cfg = getBridgeConfig();
-          await this.localMcps.ensureGatewayListening(cfg.localPort);
+          await this.localMcps.ensureGatewayListening();
           let tip = `已保存本地 MCP：${saved.name}`;
           if (cfg.sshHost && cfg.sshKeyPath) {
             const syncRes = await this.localMcps.syncToRemote(cfg);
@@ -1082,7 +1082,7 @@ export class SettingsPanel {
         }
         const cfg = getBridgeConfig();
         if (enabled) {
-          await this.localMcps.ensureGatewayListening(cfg.localPort);
+          await this.localMcps.ensureGatewayListening();
           const gwStatus = this.localMcps.getGatewayStatus(cfg);
           const gwUp = await this.bridge.probeRemoteGatewayHealth(
             cfg,
@@ -1145,7 +1145,7 @@ export class SettingsPanel {
         void this.panel.webview.postMessage({ type: "localMcpSyncBusy", busy: true });
         const cfg = getBridgeConfig();
         try {
-          await this.localMcps.ensureGatewayListening(cfg.localPort);
+          await this.localMcps.ensureGatewayListening();
           if (this.localMcps.hasEnabledServers() && cfg.sshHost && cfg.sshKeyPath) {
             const gwStatus = this.localMcps.getGatewayStatus(cfg);
             const gwUp = await this.bridge.probeRemoteGatewayHealth(
@@ -1198,10 +1198,6 @@ export class SettingsPanel {
         raw.autoConnect !== undefined ? Boolean(raw.autoConnect) : current.autoConnect,
       autoReconnect:
         raw.autoReconnect !== undefined ? Boolean(raw.autoReconnect) : current.autoReconnect,
-      keepRunningOnClose:
-        raw.keepRunningOnClose !== undefined
-          ? Boolean(raw.keepRunningOnClose)
-          : current.keepRunningOnClose,
       autoAttachWorkspaceContext:
         raw.autoAttachWorkspaceContext !== undefined
           ? Boolean(raw.autoAttachWorkspaceContext)
@@ -2235,6 +2231,12 @@ export class SettingsPanel {
             <option value="claude-fable-5-2[1m]"></option>
             <option value="claude-sonnet-5-5"></option>
             <option value="claude-haiku-5-5"></option>
+            <option value="gemini-4-neon"></option>
+            <option value="gemini-4-carbon"></option>
+            <option value="gemini-4-hydrogen"></option>
+            <option value="gemini-pro-orchestrator-neon"></option>
+            <option value="gemini-pro-orchestrator"></option>
+            <option value="gemini-pro-orchestrator-argon"></option>
           </datalist>
         </div>
         <div class="field">
@@ -2261,7 +2263,7 @@ export class SettingsPanel {
         <div class="toggle-row">
           <div>
             <div class="toggle-title">断线自动重连</div>
-            <div class="toggle-desc">切换 VPN、网络闪断或休眠唤醒后自动恢复隧道并清理远程僵尸端口</div>
+            <div class="toggle-desc">切换 VPN、网络闪断或休眠唤醒后自动恢复本窗口的隧道</div>
           </div>
           <label class="switch-wrap"><input id="autoReconnect" type="checkbox" /><span class="slider"></span></label>
         </div>
@@ -2271,13 +2273,6 @@ export class SettingsPanel {
             <div class="toggle-desc">发送消息时自动告知当前项目目录、打开文件与 Git 分支（同一会话无变化自动去重）</div>
           </div>
           <label class="switch-wrap"><input id="autoAttachWorkspaceContext" type="checkbox" /><span class="slider"></span></label>
-        </div>
-        <div class="toggle-row">
-          <div>
-            <div class="toggle-title">关闭窗口时保持后台服务运行</div>
-            <div class="toggle-desc">多窗口协作或频繁重启 VS Code 时可保持隧道不断开</div>
-          </div>
-          <label class="switch-wrap"><input id="keepRunningOnClose" type="checkbox" /><span class="slider"></span></label>
         </div>
       </div>
     </section>

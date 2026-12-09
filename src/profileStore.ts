@@ -6,6 +6,7 @@ import {
   AgentEngineType,
   BridgeConfig,
   expandHomePath,
+  deriveMcpGatewayPort,
   getBridgeConfig,
   getDefaultCliBinary,
   normalizeEngineType,
@@ -160,11 +161,13 @@ export class ProfileStore {
         continue;
       }
       if (!cleanHost || p.sshHost.trim().toLowerCase() === cleanHost) {
-        usedPorts.add(Number(p.remotePort) || 7676);
+        const basePort = Number(p.remotePort) || 7676;
+        usedPorts.add(basePort);
+        usedPorts.add(deriveMcpGatewayPort(basePort));
       }
     }
     let port = 7676;
-    while (usedPorts.has(port) && port < 7776) {
+    while (usedPorts.has(port) || usedPorts.has(deriveMcpGatewayPort(port))) {
       port += 1;
     }
     return port;

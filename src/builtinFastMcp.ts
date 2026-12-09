@@ -44,9 +44,13 @@ function resolveRipgrepPath(): string | undefined {
     cachedRipgrep = candidates.find(candidate =>
       spawnSync(candidate, ["--version"], { stdio: "ignore", timeout: 2000 }).status === 0
     ) ?? null;
-    console.info("[ddn-fast] 搜索程序:", cachedRipgrep ?? "Node 备用扫描");
   }
   return cachedRipgrep ?? undefined;
+}
+
+/** 当前使用的搜索程序说明，供网关启动时写入诊断日志 */
+export function getSearchBackendLabel(): string {
+  return resolveRipgrepPath() ?? "Node 备用扫描（结果可能不完整）";
 }
 
 /** 读取本机允许访问的项目根目录集合（DevSpace allowedRoots + 当前 VS Code 打开的工作区） */
@@ -328,13 +332,17 @@ function execFileText(
     execFile(
       cmd,
       args,
-      { cwd, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 },
+      // 16MB 可容纳约 20 万个文件路径，避免大工程 `rg --files` 超限被误判为“无结果”
+      { cwd, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err) {
-          const code = typeof (err as { code?: unknown }).code === "number"
-            ? Number((err as { code?: number }).code)
-            : 1;
-          resolve({ code, stdout: stdout ?? "", stderr: stderr ?? err.message });
+          const exitCode = (err as { code?: unknown }).code;
+          // 超时被杀、输出超限等不是程序正常退出码，统一按 -1 返回并带上原因，不能当作“无匹配”
+          if (typeof exitCode !== "number" || err.killed) {
+            resolve({ code: -1, stdout: stdout ?? "", stderr: stderr || err.message || "execution failed" });
+            return;
+          }
+          resolve({ code: exitCode, stdout: stdout ?? "", stderr: stderr ?? "" });
           return;
         }
         resolve({ code: 0, stdout: stdout ?? "", stderr: stderr ?? "" });
@@ -407,7 +415,7 @@ async function runSingleSearchQuery(
     if (rg) {
       const args = glob ? ["--files", "--iglob", pattern] : ["--files"];
       const res = await execFileText(rg, args, targetDir, 6000);
-      if (res.code !== 0 && (res.code !== 1 || res.stderr)) return `[rg: ${res.stderr}]`;
+      if (res.code === -1 || (res.code >= 2 && !res.stdout.trim())) return `[rg failed: ${res.stderr.trim()}]`;
       filtered = res.stdout.split(/\r?\n/).filter(Boolean);
     } else {
       const files = await walkProjectFilesFallback(targetDir);
@@ -443,7 +451,7 @@ async function runSingleSearchQuery(
     }
     rgArgs.push("--", pattern, targetDir);
     const res = await execFileText(rg, rgArgs, baseCwd, 8000);
-    if (res.code !== 0 && (res.code !== 1 || res.stderr)) return `[rg: ${res.stderr}]`;
+    if (res.code === -1 || (res.code >= 2 && !res.stdout.trim())) return `[rg failed: ${res.stderr.trim()}]`;
     if (!res.stdout.trim()) {
       return "(no matches)";
     }

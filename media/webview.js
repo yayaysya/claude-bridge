@@ -371,6 +371,29 @@ import { Marked, Renderer, Tokenizer } from "marked";
     { value: "max", label: "max", desc: "极限 · 最深" },
   ];
 
+  /** 按模型实际支持的思考强度对齐展示值（固定档位返回空；超出上限向下对齐） */
+  function resolveEffectiveEffort(modelOpt, rawEffort) {
+    const eff = String(rawEffort || "").trim().toLowerCase();
+    if (!eff) return "";
+    const supported = modelOpt && Array.isArray(modelOpt.supportedEfforts)
+      ? modelOpt.supportedEfforts
+      : null;
+    if (!supported) return eff;
+    if (supported.length === 0) return "";
+    if (supported.includes(eff)) return eff;
+    const order = ["low", "medium", "high", "xhigh", "max"];
+    const idx = order.indexOf(eff);
+    if (idx >= 0) {
+      for (let i = idx - 1; i >= 0; i--) {
+        if (supported.includes(order[i])) return order[i];
+      }
+      for (let i = idx + 1; i < order.length; i++) {
+        if (supported.includes(order[i])) return order[i];
+      }
+    }
+    return "";
+  }
+
   const ICON_SEND =
     '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>';
   const ICON_STOP =
@@ -555,17 +578,19 @@ import { Marked, Renderer, Tokenizer } from "marked";
       target.closest("#statusBtn") ||
       target.closest("#settingsBtn") ||
       target.closest("#permBtn") ||
-      target.closest("#modelBtn") ||
-      target.closest("#promptInput")
+      target.closest("#modelBtn")
     ) {
       return;
     }
     closePopovers();
-    hideSlashPopover();
+    if (!target.closest("#promptInput")) {
+      hideSlashPopover();
+    }
   });
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      closePopovers();
       closeTabContextMenu();
       closeRenamePopover();
     }
@@ -898,6 +923,7 @@ import { Marked, Renderer, Tokenizer } from "marked";
     }
     const hasInput =
       promptInput.value.trim().length > 0 ||
+      getPendingReviews().length > 0 ||
       Boolean(currentState && currentState.attachments && currentState.attachments.length > 0);
     sendBtn.innerHTML = ICON_SEND;
     sendBtn.className = hasInput ? "send-circle" : "send-circle muted";
@@ -930,14 +956,19 @@ import { Marked, Renderer, Tokenizer } from "marked";
       vscode.postMessage({ type: "stop" });
       return;
     }
-    const text = promptInput.value.trim();
+    const extraText = promptInput.value.trim();
+    const reviews = getPendingReviews();
     const hasAtt = currentState && currentState.attachments && currentState.attachments.length > 0;
-    if (!text && !hasAtt) {
+    if (!extraText && !hasAtt && reviews.length === 0) {
       return;
     }
+    const text = composePromptWithReviews(reviews, extraText);
     if (draftSaveTimer) {
       clearTimeout(draftSaveTimer);
       draftSaveTimer = null;
+    }
+    if (reviews.length > 0) {
+      clearPendingReviews();
     }
     promptInput.value = "";
     autoResize();
@@ -1080,6 +1111,21 @@ import { Marked, Renderer, Tokenizer } from "marked";
       autoResize();
       updateSendVisual();
       promptInput.focus();
+    } else if (msg.type === "addCodeReview" && msg.review) {
+      const r = msg.review;
+      const list = getPendingReviews();
+      list.push({
+        id: "rev_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 6),
+        quote: String(r.quote || ""),
+        comment: String(r.comment || ""),
+        filePath: r.filePath ? String(r.filePath) : "",
+        relPath: r.relPath ? String(r.relPath) : "",
+        startLine: r.startLine ? Number(r.startLine) : undefined,
+        endLine: r.endLine ? Number(r.endLine) : undefined,
+        languageId: r.languageId ? String(r.languageId) : "",
+      });
+      renderReviewQueue();
+      updateSendVisual();
     } else if (msg.type === "searchResults") {
       if ((msg.query || "").trim() === historySearchQuery) {
         historySearchHits = Array.isArray(msg.hits) ? msg.hits : [];
@@ -1212,7 +1258,11 @@ import { Marked, Renderer, Tokenizer } from "marked";
         );
       };
 
-      if (Array.isArray(q.secondaryPools) && q.secondaryPools.length > 0) {
+      if (
+        state.engine === "antigravity" &&
+        Array.isArray(q.secondaryPools) &&
+        q.secondaryPools.length > 0
+      ) {
         for (const pool of q.secondaryPools) {
           bodyHtml += renderBar(pool.label + " · 5 小时额度", pool.fiveHour);
           bodyHtml += renderBar(pool.label + " · 7 天额度", pool.sevenDay);
@@ -2269,22 +2319,47 @@ import { Marked, Renderer, Tokenizer } from "marked";
       })
       .join("");
 
-    const activeEffortObj =
-      EFFORT_OPTIONS.find((e) => e.value === currentEffort) || EFFORT_OPTIONS[0];
-    const effortHtml =
-      '<div class="popover-divider"></div>' +
-      '<div class="effort-section">' +
-      '<div class="effort-header"><span>思考强度 (Effort)</span><span>' + escapeHtml(activeEffortObj.desc) + "</span></div>" +
-      '<div class="effort-grid">' +
-      EFFORT_OPTIONS.map((opt) => {
-        const selected = opt.value === currentEffort;
-        return (
-          '<button class="effort-chip ' + (selected ? "selected" : "") + '" data-effort="' + escapeHtml(opt.value) + '" title="' + escapeHtml(opt.desc) + '">' +
-          escapeHtml(opt.label) +
-          "</button>"
-        );
-      }).join("") +
-      "</div></div>";
+    const activeModelObj =
+      displayModelOptions.find((o) => o.value === currentModel) || displayModelOptions[0];
+    const supportedEfforts = Array.isArray(activeModelObj && activeModelObj.supportedEfforts)
+      ? activeModelObj.supportedEfforts
+      : null;
+
+    let effortHtml = "";
+    if (supportedEfforts && supportedEfforts.length === 0) {
+      effortHtml =
+        '<div class="popover-divider"></div>' +
+        '<div class="effort-section">' +
+        '<div class="effort-header"><span>思考强度 (Effort)</span><span>当前模型为固定档位</span></div>' +
+        "</div>";
+    } else {
+      const visibleEfforts = EFFORT_OPTIONS.filter(
+        (opt) => !opt.value || !supportedEfforts || supportedEfforts.includes(opt.value)
+      );
+      const effectiveEffort = resolveEffectiveEffort(activeModelObj, currentEffort);
+      const activeEffortObj =
+        visibleEfforts.find((e) => e.value === effectiveEffort) || visibleEfforts[0];
+      const clampedNote =
+        currentEffort && effectiveEffort && currentEffort !== effectiveEffort
+          ? "（原 " + currentEffort + " 已对齐）"
+          : "";
+      effortHtml =
+        '<div class="popover-divider"></div>' +
+        '<div class="effort-section">' +
+        '<div class="effort-header"><span>思考强度 (Effort)</span><span>' +
+        escapeHtml(activeEffortObj.desc + clampedNote) +
+        "</span></div>" +
+        '<div class="effort-grid">' +
+        visibleEfforts.map((opt) => {
+          const selected = opt.value === effectiveEffort;
+          return (
+            '<button class="effort-chip ' + (selected ? "selected" : "") + '" data-effort="' + escapeHtml(opt.value) + '" title="' + escapeHtml(opt.desc) + '">' +
+            escapeHtml(opt.label) +
+            "</button>"
+          );
+        }).join("") +
+        "</div></div>";
+    }
 
     modelPopover.innerHTML = modelsHtml + effortHtml;
 
@@ -2443,6 +2518,9 @@ import { Marked, Renderer, Tokenizer } from "marked";
       lastLoadedSessionId = activeSid;
       promptInput.value = (state.activeSession && state.activeSession.draftText) || "";
       autoResize();
+      hideSelectionActionBar();
+      closeInlineCommentPopover();
+      renderReviewQueue();
     }
 
     // 顶栏品牌图标、会话名 & 置顶图钉 & 状态
@@ -2487,7 +2565,8 @@ import { Marked, Renderer, Tokenizer } from "marked";
     const activeModel =
       activeModelList.find((m) => m.value === (state.model || "")) ||
       (state.model ? { short: state.model } : activeModelList[0]);
-    const effortSuffix = state.effort ? " · " + state.effort : "";
+    const effectiveEffort = resolveEffectiveEffort(activeModel, state.effort || "");
+    const effortSuffix = effectiveEffort ? " · " + effectiveEffort : "";
     modelBtnLabel.textContent = activeModel.short + effortSuffix;
 
     if (promptInput) {
@@ -3032,7 +3111,7 @@ import { Marked, Renderer, Tokenizer } from "marked";
       return (
         '<div class="msg-user-card" data-msg-id="' + escapeHtml(m.id) + '">' +
         attHtml +
-        '<div class="msg-user-text">' + escapeHtml(m.text) + "</div>" +
+        '<div class="msg-user-text">' + renderUserMessageText(m.text) + "</div>" +
         timeHtml +
         "</div>"
       );
@@ -3211,6 +3290,445 @@ import { Marked, Renderer, Tokenizer } from "marked";
     html += "</div>";
     return html;
   }
+
+  // =========================================================
+  // 划词批注（逐句评审模式）：选中 AI 回复 -> 就地弹出批注框 -> 汇总到发送框上方 -> 一键整齐发送
+  // =========================================================
+  const pendingReviewsBySession = new Map();
+  let pendingSelection = null;
+  let editingReviewId = null;
+
+  function getActiveReviewKey() {
+    return (currentState && currentState.activeSession && currentState.activeSession.id) || "__default__";
+  }
+
+  function getPendingReviews() {
+    const key = getActiveReviewKey();
+    let list = pendingReviewsBySession.get(key);
+    if (!list) {
+      list = [];
+      pendingReviewsBySession.set(key, list);
+    }
+    return list;
+  }
+
+  function clearPendingReviews() {
+    pendingReviewsBySession.set(getActiveReviewKey(), []);
+    renderReviewQueue();
+  }
+
+  function toBlockquote(raw) {
+    return String(raw || "")
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((line) => "> " + line)
+      .join("\n");
+  }
+
+  function formatReviewLocation(item) {
+    if (!item || (!item.relPath && !item.filePath)) {
+      return "";
+    }
+    const labelPath = item.relPath || item.filePath;
+    if (item.startLine) {
+      const lineStr =
+        item.endLine && item.endLine !== item.startLine
+          ? "L" + item.startLine + "-L" + item.endLine
+          : "L" + item.startLine;
+      return labelPath + ":" + lineStr;
+    }
+    return labelPath;
+  }
+
+  function composeSingleReviewBlock(item) {
+    const loc = formatReviewLocation(item);
+    const quotePart = toBlockquote(item.quote);
+    const header = loc ? "代码 `" + loc + "`：\n" + quotePart : quotePart;
+    const parts = [header];
+    if (item.comment) {
+      parts.push(item.comment);
+    }
+    return parts.join("\n\n");
+  }
+
+  function composePromptWithReviews(reviews, extraText) {
+    if (!reviews || reviews.length === 0) {
+      return extraText;
+    }
+    if (reviews.length === 1) {
+      const parts = [composeSingleReviewBlock(reviews[0])];
+      if (extraText) {
+        parts.push(extraText);
+      }
+      return parts.join("\n\n");
+    }
+    const blocks = ["针对以下内容，我有几处问题："];
+    reviews.forEach((item, idx) => {
+      blocks.push(String(idx + 1) + ".\n" + composeSingleReviewBlock(item));
+    });
+    if (extraText) {
+      blocks.push("补充说明：\n" + extraText);
+    }
+    return blocks.join("\n\n");
+  }
+
+  // 用户气泡内的引用块美化：把 "> " 开头的连续行渲染成整齐的引用块，普通消息保持原样
+  function renderUserMessageText(raw) {
+    const text = String(raw || "").replace(/\r\n/g, "\n");
+    if (!/^>/m.test(text)) {
+      return escapeHtml(text);
+    }
+    const lines = text.split("\n");
+    const chunks = [];
+    let quoteLines = [];
+    let normalLines = [];
+
+    const flushNormal = () => {
+      if (normalLines.length === 0) return;
+      const joined = normalLines.join("\n").replace(/^\n+|\n+$/g, "");
+      if (joined) {
+        chunks.push('<div class="user-text-seg">' + escapeHtml(joined) + "</div>");
+      }
+      normalLines = [];
+    };
+
+    const flushQuote = () => {
+      if (quoteLines.length === 0) return;
+      chunks.push('<div class="user-quote-block">' + escapeHtml(quoteLines.join("\n")) + "</div>");
+      quoteLines = [];
+    };
+
+    lines.forEach((line) => {
+      if (/^>\s?/.test(line)) {
+        flushNormal();
+        quoteLines.push(line.replace(/^>\s?/, ""));
+      } else {
+        flushQuote();
+        normalLines.push(line);
+      }
+    });
+    flushQuote();
+    flushNormal();
+    return chunks.join("");
+  }
+
+  // 在输入框上方插入待发送批注列表容器
+  const reviewQueueBar = document.createElement("div");
+  reviewQueueBar.id = "reviewQueueBar";
+  reviewQueueBar.className = "review-queue-bar";
+  reviewQueueBar.style.display = "none";
+  if (promptInput && promptInput.parentNode) {
+    promptInput.parentNode.insertBefore(reviewQueueBar, promptInput);
+  }
+
+  // 划词浮动按钮
+  const selectionActionBar = document.createElement("div");
+  selectionActionBar.id = "selectionActionBar";
+  selectionActionBar.className = "selection-action-bar";
+  selectionActionBar.innerHTML =
+    '<button type="button" class="selection-action-btn" id="selectionAnnotateBtn" title="针对选中的文字添加批注提问">' +
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>' +
+    "<span>批注提问</span></button>";
+  document.body.appendChild(selectionActionBar);
+
+  // 就地批注弹层（方式 B）
+  const inlineCommentPopover = document.createElement("div");
+  inlineCommentPopover.id = "inlineCommentPopover";
+  inlineCommentPopover.className = "inline-comment-popover";
+  inlineCommentPopover.innerHTML =
+    '<div class="inline-comment-head">' +
+    '<span class="inline-comment-title" id="inlineCommentTitle">添加批注</span>' +
+    '<button type="button" class="inline-comment-close" id="inlineCommentClose" title="关闭 (Esc)">×</button>' +
+    "</div>" +
+    '<div class="inline-comment-quote" id="inlineCommentQuote"></div>' +
+    '<textarea id="inlineCommentInput" class="inline-comment-input" rows="3" placeholder="写下针对这段话的问题或意见… (Enter 加入批注，Shift+Enter 换行)"></textarea>' +
+    '<div class="inline-comment-foot">' +
+    '<span class="inline-comment-hint">Enter 加入 · Ctrl+Enter 直接发</span>' +
+    '<div class="inline-comment-btns">' +
+    '<button type="button" class="inline-comment-btn secondary" id="inlineCommentCancel">取消</button>' +
+    '<button type="button" class="inline-comment-btn secondary" id="inlineCommentSendNow" style="display:none;">直接发送</button>' +
+    '<button type="button" class="inline-comment-btn primary" id="inlineCommentConfirm">加入批注</button>' +
+    "</div></div>";
+  document.body.appendChild(inlineCommentPopover);
+
+  const selectionAnnotateBtn = document.getElementById("selectionAnnotateBtn");
+  const inlineCommentTitle = document.getElementById("inlineCommentTitle");
+  const inlineCommentClose = document.getElementById("inlineCommentClose");
+  const inlineCommentQuote = document.getElementById("inlineCommentQuote");
+  const inlineCommentInput = document.getElementById("inlineCommentInput");
+  const inlineCommentCancel = document.getElementById("inlineCommentCancel");
+  const inlineCommentSendNow = document.getElementById("inlineCommentSendNow");
+  const inlineCommentConfirm = document.getElementById("inlineCommentConfirm");
+
+  function hideSelectionActionBar() {
+    selectionActionBar.classList.remove("open");
+  }
+
+  function closeInlineCommentPopover() {
+    inlineCommentPopover.classList.remove("open");
+    editingReviewId = null;
+    pendingSelection = null;
+  }
+
+  function positionPopoverNearRect(el, rect, preferAbove) {
+    el.style.visibility = "hidden";
+    el.classList.add("open");
+    const box = el.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 8;
+
+    let left = rect.left + rect.width / 2 - box.width / 2;
+    left = Math.max(margin, Math.min(left, vw - box.width - margin));
+
+    let top;
+    if (preferAbove) {
+      top = rect.top - box.height - 8;
+      if (top < margin) {
+        top = rect.bottom + 8;
+      }
+    } else {
+      top = rect.bottom + 8;
+      if (top + box.height > vh - margin) {
+        top = rect.top - box.height - 8;
+      }
+    }
+    top = Math.max(margin, Math.min(top, vh - box.height - margin));
+
+    el.style.left = Math.round(left) + "px";
+    el.style.top = Math.round(top) + "px";
+    el.style.visibility = "visible";
+  }
+
+  function openInlineCommentPopover(quoteText, anchorRect, editItem) {
+    hideSelectionActionBar();
+    editingReviewId = editItem ? editItem.id : null;
+    pendingSelection = { text: quoteText, rect: anchorRect };
+
+    inlineCommentTitle.textContent = editItem ? "编辑批注" : "添加批注";
+    inlineCommentConfirm.textContent = editItem ? "保存修改" : "加入批注";
+    inlineCommentQuote.textContent = quoteText;
+    inlineCommentQuote.title = quoteText;
+    inlineCommentInput.value = editItem ? editItem.comment : "";
+
+    // 仅在新增且当前列表为空时提供“直接发送”，单条追问一步到位
+    const canSendNow = !editItem && getPendingReviews().length === 0;
+    inlineCommentSendNow.style.display = canSendNow ? "inline-flex" : "none";
+
+    positionPopoverNearRect(inlineCommentPopover, anchorRect, false);
+    inlineCommentInput.focus();
+    inlineCommentInput.setSelectionRange(inlineCommentInput.value.length, inlineCommentInput.value.length);
+  }
+
+  function commitInlineComment(sendImmediately) {
+    if (!pendingSelection || !pendingSelection.text) {
+      closeInlineCommentPopover();
+      return;
+    }
+    const comment = (inlineCommentInput.value || "").trim();
+    const list = getPendingReviews();
+    if (editingReviewId) {
+      const target = list.find((item) => item.id === editingReviewId);
+      if (target) {
+        target.comment = comment;
+      }
+    } else {
+      list.push({
+        id: "rev_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 6),
+        quote: pendingSelection.text,
+        comment,
+      });
+    }
+    closeInlineCommentPopover();
+    try {
+      const sel = window.getSelection();
+      if (sel) sel.removeAllRanges();
+    } catch (_) {}
+    renderReviewQueue();
+    updateSendVisual();
+    if (sendImmediately) {
+      triggerSend();
+    }
+  }
+
+  function renderReviewQueue() {
+    const list = getPendingReviews();
+    if (!list || list.length === 0) {
+      reviewQueueBar.style.display = "none";
+      reviewQueueBar.innerHTML = "";
+      return;
+    }
+    const itemsHtml = list
+      .map((item, idx) => {
+        const quoteOneLine = item.quote.replace(/\s+/g, " ").trim();
+        const loc = formatReviewLocation(item);
+        const fileBadgeHtml = loc
+          ? '<span class="review-item-file" data-review-open-file="' +
+            escapeHtml(item.filePath || "") +
+            '" data-review-open-line="' +
+            (item.startLine || "") +
+            '" title="点击跳转到该代码位置：' +
+            escapeHtml(loc) +
+            '">📄 ' +
+            escapeHtml(loc) +
+            "</span>"
+          : "";
+        const commentHtml = item.comment
+          ? '<div class="review-item-comment">' + escapeHtml(item.comment) + "</div>"
+          : '<div class="review-item-comment empty">点击补充针对这段内容的问题…</div>';
+        return (
+          '<div class="review-item" data-review-edit="' + escapeHtml(item.id) + '" title="点击编辑这条批注">' +
+          '<span class="review-item-idx">' + String(idx + 1) + "</span>" +
+          '<div class="review-item-body">' +
+          fileBadgeHtml +
+          '<div class="review-item-quote" title="' + escapeHtml(item.quote) + '">' + escapeHtml(quoteOneLine) + "</div>" +
+          commentHtml +
+          "</div>" +
+          '<button type="button" class="review-item-del" data-review-del="' + escapeHtml(item.id) + '" title="移除这条批注">×</button>' +
+          "</div>"
+        );
+      })
+      .join("");
+
+    reviewQueueBar.innerHTML =
+      '<div class="review-queue-head">' +
+      '<span class="review-queue-title">💬 待发送批注 (' + String(list.length) + ")</span>" +
+      '<button type="button" class="review-queue-clear" id="reviewQueueClearBtn">清空</button>' +
+      "</div>" +
+      '<div class="review-queue-list">' + itemsHtml + "</div>";
+    reviewQueueBar.style.display = "flex";
+
+    const clearBtn = document.getElementById("reviewQueueClearBtn");
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        clearPendingReviews();
+        updateSendVisual();
+      });
+    }
+    reviewQueueBar.querySelectorAll("[data-review-del]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const id = btn.dataset.reviewDel;
+        const next = getPendingReviews().filter((x) => x.id !== id);
+        pendingReviewsBySession.set(getActiveReviewKey(), next);
+        renderReviewQueue();
+        updateSendVisual();
+      });
+    });
+    reviewQueueBar.querySelectorAll("[data-review-open-file]").forEach((el) => {
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const filePath = el.dataset.reviewOpenFile;
+        if (!filePath) return;
+        vscode.postMessage({
+          type: "openFile",
+          filePath,
+          startLine: el.dataset.reviewOpenLine ? Number(el.dataset.reviewOpenLine) : undefined,
+        });
+      });
+    });
+    reviewQueueBar.querySelectorAll("[data-review-edit]").forEach((row) => {
+      row.addEventListener("click", () => {
+        const id = row.dataset.reviewEdit;
+        const item = getPendingReviews().find((x) => x.id === id);
+        if (!item) return;
+        const rect = row.getBoundingClientRect();
+        openInlineCommentPopover(item.quote, rect, item);
+      });
+    });
+  }
+
+  function isNodeInAssistantContent(node) {
+    if (!node) return false;
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    if (!el || typeof el.closest !== "function") return false;
+    if (!el.closest(".msg-assistant")) return false;
+    if (el.closest(".msg-footer, button, input, textarea")) return false;
+    return true;
+  }
+
+  messagesEl.addEventListener("mouseup", (e) => {
+    if (selectionActionBar.contains(e.target) || inlineCommentPopover.contains(e.target)) {
+      return;
+    }
+    setTimeout(() => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        hideSelectionActionBar();
+        return;
+      }
+      if (!isNodeInAssistantContent(sel.anchorNode) || !isNodeInAssistantContent(sel.focusNode)) {
+        hideSelectionActionBar();
+        return;
+      }
+      const rawText = sel.toString().replace(/\r\n/g, "\n").trim();
+      if (rawText.length < 2) {
+        hideSelectionActionBar();
+        return;
+      }
+      const rect = sel.getRangeAt(0).getBoundingClientRect();
+      if (!rect || (rect.width === 0 && rect.height === 0)) {
+        hideSelectionActionBar();
+        return;
+      }
+      pendingSelection = { text: rawText, rect };
+      positionPopoverNearRect(selectionActionBar, rect, true);
+    }, 10);
+  });
+
+  messagesEl.addEventListener("scroll", () => {
+    if (selectionActionBar.classList.contains("open")) {
+      hideSelectionActionBar();
+    }
+  });
+
+  selectionAnnotateBtn.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+  });
+  selectionAnnotateBtn.addEventListener("click", () => {
+    if (!pendingSelection) return;
+    openInlineCommentPopover(pendingSelection.text, pendingSelection.rect, null);
+  });
+
+  inlineCommentClose.addEventListener("click", closeInlineCommentPopover);
+  inlineCommentCancel.addEventListener("click", closeInlineCommentPopover);
+  inlineCommentConfirm.addEventListener("click", () => commitInlineComment(false));
+  inlineCommentSendNow.addEventListener("click", () => commitInlineComment(true));
+
+  inlineCommentInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeInlineCommentPopover();
+      return;
+    }
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+      e.preventDefault();
+      commitInlineComment(true);
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      commitInlineComment(false);
+    }
+  });
+
+  document.addEventListener("mousedown", (e) => {
+    if (
+      selectionActionBar.classList.contains("open") &&
+      !selectionActionBar.contains(e.target)
+    ) {
+      hideSelectionActionBar();
+    }
+    if (
+      inlineCommentPopover.classList.contains("open") &&
+      !inlineCommentPopover.contains(e.target) &&
+      !selectionActionBar.contains(e.target) &&
+      !(e.target && e.target.closest && e.target.closest("[data-review-edit]"))
+    ) {
+      closeInlineCommentPopover();
+    }
+  });
 
   vscode.postMessage({ type: "ready" });
 })();

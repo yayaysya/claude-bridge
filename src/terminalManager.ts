@@ -8,6 +8,7 @@ import {
   resolveRemoteCliPath,
   shellQuote,
 } from "./config";
+import { buildAgyModelAndEffortArgs } from "./engines/antigravityEngine";
 
 /**
  * 原生远程终端管理器（完整交互能力 + 复杂命令兜底）
@@ -49,12 +50,8 @@ export class TerminalManager {
       } else if (cfg.permissionMode === "bypassPermissions") {
         cliArgs.push("--dangerously-skip-permissions");
       }
-      if (cfg.model && !/^claude-(fable|haiku)/i.test(cfg.model)) {
-        cliArgs.push("--model", shellQuote(cfg.model));
-      }
-      if (cfg.effort) {
-        cliArgs.push("--effort", shellQuote(cfg.effort));
-      }
+      const agyModelArgs = buildAgyModelAndEffortArgs(cfg.model, cfg.effort);
+      cliArgs.push(...agyModelArgs.cliArgs);
     } else {
       cliArgs.push("--permission-mode", shellQuote(cfg.permissionMode));
       if (cfg.model) {

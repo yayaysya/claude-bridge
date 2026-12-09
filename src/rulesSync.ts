@@ -25,7 +25,6 @@ export interface RulesSyncResult {
 }
 
 const RULES_HASH_STORAGE_KEY = "claudeBridge.lastSyncedRulesHash.v1";
-const LEGACY_RULES_HASH_KEY = "ec2Claude.lastSyncedRulesHash.v1";
 
 /**
  * 本地 CLAUDE.md 规则同步器
@@ -94,9 +93,9 @@ export class RulesSyncManager {
       .update(`${engine}:${cfg.sshHost}:${cfg.sshPort}:${cfg.sshUser}:${remoteRulePath}\n${routingBlock}\n${mergedBody}`)
       .digest("hex");
 
-    const savedHash =
-      this.state.get<string>(RULES_HASH_STORAGE_KEY) ??
-      this.state.get<string>(LEGACY_RULES_HASH_KEY);
+    // 指纹按远端目标分开保存，多个窗口连不同服务器时互不覆盖
+    const hashStorageKey = `${RULES_HASH_STORAGE_KEY}:${engine}:${cfg.sshHost}:${cfg.sshPort}:${cfg.sshUser}`;
+    const savedHash = this.state.get<string>(hashStorageKey);
     if (!options?.force && savedHash === hash) {
       return {
         ok: true,
@@ -194,7 +193,7 @@ if updated != existing:
       };
     }
 
-    await this.state.update(RULES_HASH_STORAGE_KEY, hash);
+    await this.state.update(hashStorageKey, hash);
     const totalBytes = Buffer.byteLength(routingBlock + mergedBody, "utf8");
     const fileNames = existingFiles.map((f) => path.basename(f.filePath)).join(", ");
     this.output.appendLine(

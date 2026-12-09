@@ -1,3 +1,4 @@
+import * as crypto from "crypto";
 import * as os from "os";
 import * as path from "path";
 import * as fs from "fs";
@@ -6,6 +7,32 @@ import * as vscode from "vscode";
 
 let extensionRootPath = "";
 let cachedHasNativeNc: boolean | undefined;
+/** auto 代理模式下若检测到经由代理 SSH 超时，记录该主机的直连回退标记，让对话/同步/探测统一走直连 */
+const runtimeDirectFallbackHosts = new Set<string>();
+
+function getSshHostKey(
+  cfg: Pick<BridgeConfig, "sshUser" | "sshHost" | "sshPort">
+): string {
+  return `${cfg.sshUser}@${cfg.sshHost}:${cfg.sshPort}`;
+}
+
+export function setRuntimeDirectFallback(
+  cfg: Pick<BridgeConfig, "sshUser" | "sshHost" | "sshPort">,
+  useDirect: boolean
+): void {
+  const key = getSshHostKey(cfg);
+  if (useDirect) {
+    runtimeDirectFallbackHosts.add(key);
+  } else {
+    runtimeDirectFallbackHosts.delete(key);
+  }
+}
+
+export function hasRuntimeDirectFallback(
+  cfg: Pick<BridgeConfig, "sshUser" | "sshHost" | "sshPort">
+): boolean {
+  return runtimeDirectFallbackHosts.has(getSshHostKey(cfg));
+}
 
 /** 活跃服务器档案覆盖快照（由 ProfileStore 注入，避免 WSL Machine/User settings.json 作用域冲突导致引擎和模型不同步） */
 export interface ActiveProfileOverlay {
@@ -84,7 +111,6 @@ export interface BridgeConfig {
   chatTheme: ChatTheme;
   autoConnect: boolean;
   autoReconnect: boolean;
-  keepRunningOnClose: boolean;
   autoAttachWorkspaceContext: boolean;
   syncLocalRules: boolean;
   syncLocalSkills: boolean;
@@ -258,12 +284,6 @@ export function getBridgeConfig(): BridgeConfig {
     chatTheme: resolvedTheme,
     autoConnect: readCompat<boolean>(cfg, legacy, "autoConnect", true),
     autoReconnect: readCompat<boolean>(cfg, legacy, "autoReconnect", true),
-    keepRunningOnClose: readCompat<boolean>(
-      cfg,
-      legacy,
-      "keepRunningOnClose",
-      false
-    ),
     autoAttachWorkspaceContext: readCompat<boolean>(
       cfg,
       legacy,
@@ -341,7 +361,10 @@ export interface ResolvedSshProxy {
  * - auto：自动读取环境变量 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY
  * - 手动地址：支持 http://host:port、socks5://host:port 或 host:port
  */
-export function resolveSshProxy(cfg: BridgeConfig): ResolvedSshProxy | undefined {
+export function resolveSshProxy(
+  cfg: BridgeConfig,
+  options?: { ignoreRuntimeFallback?: boolean }
+): ResolvedSshProxy | undefined {
   const rawSetting = (cfg.sshProxy || "auto").trim();
   const lower = rawSetting.toLowerCase();
   if (lower === "off" || lower === "none" || lower === "direct") {
@@ -350,6 +373,9 @@ export function resolveSshProxy(cfg: BridgeConfig): ResolvedSshProxy | undefined
 
   let candidate = rawSetting;
   if (lower === "auto" || !candidate) {
+    if (!options?.ignoreRuntimeFallback && hasRuntimeDirectFallback(cfg)) {
+      return undefined;
+    }
     candidate =
       process.env.HTTPS_PROXY ||
       process.env.https_proxy ||
@@ -397,11 +423,16 @@ export function resolveSshProxy(cfg: BridgeConfig): ResolvedSshProxy | undefined
 /**
  * 构造基础 SSH 参数：
  * 1. 显式禁止透传本地 LANG / LC_* 环境变量，不向远程暴露本地语言特征；
- * 2. 按 sshProxy 设置动态挂载 nc ProxyCommand（支持 HTTP CONNECT 与 SOCKS5）。
+ * 2. 按 sshProxy 设置动态挂载 nc ProxyCommand（支持 HTTP CONNECT 与 SOCKS5）；
+ * 3. POSIX 环境下默认开启 ControlMaster 复用短连接，避免频繁握手拖慢或触发限流。
  */
 export function buildBaseSshArgs(
   cfg: BridgeConfig,
-  options?: { batchMode?: boolean; proxy?: ResolvedSshProxy | null }
+  options?: {
+    batchMode?: boolean;
+    proxy?: ResolvedSshProxy | null;
+    controlMaster?: boolean;
+  }
 ): string[] {
   const args: string[] = [
     "-i",
@@ -412,6 +443,8 @@ export function buildBaseSshArgs(
     "StrictHostKeyChecking=accept-new",
     "-o",
     "ConnectTimeout=15",
+    "-o",
+    "TCPKeepAlive=yes",
     "-o",
     "ServerAliveInterval=20",
     "-o",
@@ -424,6 +457,31 @@ export function buildBaseSshArgs(
 
   const effectiveProxy =
     options?.proxy === undefined ? resolveSshProxy(cfg) : options.proxy;
+
+  if (process.platform !== "win32" && options?.controlMaster !== false) {
+    try {
+      const uid = typeof process.getuid === "function" ? String(process.getuid()) : "u";
+      const sockDir = path.join(os.tmpdir(), `ddn-ssh-${uid}`);
+      fs.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
+      const sockKey = crypto
+        .createHash("sha256")
+        .update(`${cfg.sshUser}@${cfg.sshHost}:${cfg.sshPort}|${effectiveProxy?.display ?? "direct"}`)
+        .digest("hex")
+        .slice(0, 12);
+      const sockPath = path.join(sockDir, `cm-${sockKey}`);
+      args.push(
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        `ControlPath=${sockPath}`,
+        "-o",
+        "ControlPersist=120"
+      );
+    } catch {
+      // 控制套接字目录不可写时回退为普通独立连接
+    }
+  }
+
   if (effectiveProxy) {
     const proxyScript = extensionRootPath
       ? path.join(extensionRootPath, "dist", "proxyBridge.js")
@@ -542,4 +600,12 @@ export function getActiveWorkspacePath(): string | undefined {
 /** 获取当前扩展宿主的 VS Code 安装目录，用于定位内置搜索程序。 */
 export function getVsCodeAppRoot(): string {
   return vscode.env.appRoot;
+}
+
+/** 根据档案远程端口计算远程 MCP 桥接网关端口（7676 -> 17676，天然支持多人多端口隔离） */
+export function deriveMcpGatewayPort(basePort: number): number {
+  const safeBase = Number.isFinite(basePort) && basePort > 0 ? basePort : 7676;
+  const candidate = safeBase + 10000;
+  if (candidate <= 65535) return candidate;
+  return safeBase + 100 <= 65535 ? safeBase + 100 : safeBase - 10000;
 }

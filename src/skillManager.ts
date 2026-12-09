@@ -590,7 +590,7 @@ export class SkillManager {
     );
     const preferredModelArgs =
       engine === "antigravity"
-        ? ["--model", shellQuote("gemini-3.8-flash-medium")]
+        ? ["--model", shellQuote("gemini-4-carbon-low")]
         : ["--model", "sonnet"];
     let res = await runExtract(preferredModelArgs);
     if (!res.ok && /model|invalid|not found|recognized/i.test(res.reason)) {

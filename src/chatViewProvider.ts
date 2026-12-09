@@ -6,6 +6,7 @@ import * as vscode from "vscode";
 import { BridgeManager } from "./bridgeManager";
 import { ClaudeClient, ClaudeRunHandle } from "./claudeClient";
 import { AgentImageInput } from "./engines/types";
+import { normalizeAgyBaseModel } from "./engines/antigravityEngine";
 import { HtmlPreviewServer } from "./htmlPreviewServer";
 import {
   ChatTheme,
@@ -55,6 +56,17 @@ import {
   WorkflowViewPayload,
 } from "./workflowManager";
 
+/** 从代码编辑器行内批注框提交到聊天窗待发送列表的单条代码评审 */
+export interface CodeReviewInput {
+  filePath: string;
+  relPath: string;
+  startLine: number;
+  endLine: number;
+  languageId: string;
+  quote: string;
+  comment: string;
+}
+
 /**
  * 侧边栏 Agent 聊天面板（DuDuNiao · 渡渡鸟）
  * 支持流式回复、多 VPS 秒切、草稿与附件持久化、工作区/Git 感知、实时额度与文件行号点击跳转。
@@ -63,6 +75,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewId = "claudeBridge.chatView";
 
   private view: vscode.WebviewView | undefined;
+  private pendingCodeReviews: CodeReviewInput[] = [];
   private activeRun: ClaudeRunHandle | undefined;
   private runningSessionId: string | undefined;
   private streamingMessageId: string | undefined;
@@ -160,15 +173,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     this.isRefreshingQuota = true;
     this.syncState();
+    const cfg = getBridgeConfig();
     const profileId = this.profiles.getActiveProfile().id;
     try {
-      const partial = await this.claude.fetchQuota(getBridgeConfig());
+      const partial = await this.claude.fetchQuota(cfg);
         if (partial) {
           const prev = this.sessions.getQuota(profileId);
           const now = Date.now();
           const merged: QuotaSnapshot = {
             ...prev,
             ...partial,
+            // 切回 Claude 引擎时清除历史上 Antigravity 残留的多模型池，防止弹窗继续显示 Gemini 额度
+            secondaryPools:
+              normalizeEngineType(cfg.engine) === "antigravity"
+                ? (partial.secondaryPools ?? prev?.secondaryPools)
+                : undefined,
             updatedAt: partial.updatedAt ?? now,
           };
           this.sessions.saveQuota(merged, profileId);
@@ -198,6 +217,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     await vscode.commands.executeCommand("claudeBridge.chatView.focus");
     this.syncState();
+  }
+
+  /** 将编辑器里提交的代码批注推入聊天窗的「待发送批注」列表，不抢占编辑器焦点 */
+  public async addCodeReview(review: CodeReviewInput): Promise<void> {
+    if (this.view) {
+      void this.view.webview.postMessage({ type: "addCodeReview", review });
+      return;
+    }
+    this.pendingCodeReviews.push(review);
+    await vscode.commands.executeCommand("claudeBridge.chatView.focus");
   }
 
   /** 向 Webview 推送完整状态快照 */
@@ -322,7 +351,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         engineLabel: getEngineDisplayName(activeEngine),
         modelOptions: this.claude.getPresetModels(activeEngine),
         permissionMode: cfg.permissionMode,
-        model: cfg.model,
+        model: activeEngine === "antigravity" ? normalizeAgyBaseModel(cfg.model) : cfg.model,
         effort: cfg.effort,
         chatTheme: cfg.chatTheme,
         syncLocalRules: cfg.syncLocalRules,
@@ -378,6 +407,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       case "ready":
         void this.refreshGitBadge(false);
         this.syncState();
+        if (this.pendingCodeReviews.length > 0 && this.view) {
+          for (const review of this.pendingCodeReviews) {
+            void this.view.webview.postMessage({ type: "addCodeReview", review });
+          }
+          this.pendingCodeReviews = [];
+        }
         this.maybeAutoRefreshExpiredQuota();
         break;
 

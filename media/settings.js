@@ -346,7 +346,7 @@
     const listEl = $("localMcpsList");
     const badgeEl = $("localMcpGatewayBadge");
     if (badgeEl && gateway) {
-      const gwPort = gateway.localGatewayPort || 17676;
+      const gwPort = gateway.localGatewayPort;
       const remotePort = gateway.remoteGatewayPort || 17676;
       const runningCount = Array.isArray(gateway.runningWorkers)
         ? gateway.runningWorkers.length
@@ -354,7 +354,7 @@
       badgeEl.className = "check-pill " + (gateway.listening ? "ok" : "warn");
       badgeEl.textContent = gateway.listening
         ? "✓ 本地网关 :" + gwPort + " 已就绪（远程映射 :" + remotePort + (runningCount > 0 ? " · 活跃 " + runningCount + " 个" : "") + "）"
-        : "本地网关待命（导入或重连后自动开启 :" + gwPort + " ➔ 远程 :" + remotePort + "）";
+        : "本地网关待命（导入或重连后自动分配端口 ➔ 远程 :" + remotePort + "）";
     }
     if (!listEl) return;
     if (cachedLocalMcps.length === 0) {
@@ -602,7 +602,6 @@
       effort: $("effort").value,
       autoConnect: $("autoConnect").checked,
       autoReconnect: $("autoReconnect").checked,
-      keepRunningOnClose: $("keepRunningOnClose").checked,
       autoAttachWorkspaceContext: $("autoAttachWorkspaceContext").checked,
       syncLocalRules: $("syncLocalRules").checked,
       syncLocalSkills: $("syncLocalSkills") ? $("syncLocalSkills").checked : true,
@@ -1255,7 +1254,6 @@
       $("effort").value = cfg.effort || "";
       $("autoConnect").checked = Boolean(cfg.autoConnect);
       $("autoReconnect").checked = Boolean(cfg.autoReconnect);
-      $("keepRunningOnClose").checked = Boolean(cfg.keepRunningOnClose);
       $("autoAttachWorkspaceContext").checked = Boolean(cfg.autoAttachWorkspaceContext);
       $("syncLocalRules").checked = Boolean(cfg.syncLocalRules);
       if ($("syncLocalSkills")) {

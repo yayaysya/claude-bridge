@@ -125,10 +125,27 @@
       {
         "command": "claudeBridge.viewRemoteMemories",
         "title": "渡渡鸟: 拉取并查看远程记忆"
+      },
+      {
+        "command": "claudeBridge.annotateSelection",
+        "title": "渡渡鸟: 批注这段代码"
+      },
+      {
+        "command": "claudeBridge.submitCodeAnnotation",
+        "title": "加入批注"
+      },
+      {
+        "command": "claudeBridge.cancelCodeAnnotation",
+        "title": "取消"
       }
     ],
     "menus": {
       "editor/context": [
+        {
+          "command": "claudeBridge.annotateSelection",
+          "when": "editorTextFocus",
+          "group": "claudeBridge@0"
+        },
         {
           "command": "claudeBridge.sendSelection",
           "when": "editorHasSelection",
@@ -139,8 +156,32 @@
           "when": "editorTextFocus",
           "group": "claudeBridge@2"
         }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "claudeBridge.submitCodeAnnotation",
+          "when": "commentController == duduniao-code-review",
+          "group": "1_actions@1"
+        },
+        {
+          "command": "claudeBridge.cancelCodeAnnotation",
+          "when": "commentController == duduniao-code-review",
+          "group": "1_actions@2"
+        }
       ]
     },
+    "keybindings": [
+      {
+        "command": "editor.action.submitComment",
+        "key": "enter",
+        "when": "commentEditorFocused && commentController == duduniao-code-review"
+      },
+      {
+        "command": "claudeBridge.cancelCodeAnnotation",
+        "key": "escape",
+        "when": "commentEditorFocused && commentController == duduniao-code-review"
+      }
+    ],
     "configuration": {
       "title": "DuDuNiao · 渡渡鸟",
       "properties": {
@@ -263,11 +304,6 @@
           "type": "boolean",
           "default": true,
           "description": "隧道意外断开或电脑休眠唤醒后自动重连"
-        },
-        "claudeBridge.keepRunningOnClose": {
-          "type": "boolean",
-          "default": false,
-          "description": "关闭 VS Code 窗口时是否保留由本插件启动的后台服务与隧道"
         },
         "claudeBridge.autoAttachWorkspaceContext": {
           "type": "boolean",

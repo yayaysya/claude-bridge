@@ -32,6 +32,8 @@ export interface EngineModelOption {
   short: string;
   title: string;
   desc: string;
+  /** 该模型支持的思考强度列表（未设置表示不限制；空数组表示固定档位不支持调节） */
+  supportedEfforts?: string[];
 }
 
 /** 单张待发送给远程 AI 引擎的图片数据 */
