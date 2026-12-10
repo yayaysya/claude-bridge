@@ -17,10 +17,10 @@ import {
   normalizeEngineType,
   PermissionMode,
   updateChatTheme,
-  updateEffort,
-  updateModel,
-  updatePermissionMode,
   updateSyncLocalRules,
+  updateWindowEffort,
+  updateWindowModel,
+  updateWindowPermissionMode,
 } from "./config";
 import {
   ChatMessage,
@@ -297,6 +297,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     ) {
       effectiveContextTokens = activeProfileQuota.lastContextTokens;
     }
+    const effectiveContextWindow =
+      activeSession.lastContextWindow ||
+      activeProfileQuota?.lastContextWindow ||
+      200000;
 
     const editor = vscode.window.activeTextEditor;
     let activeEditor:
@@ -372,6 +376,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         sessionCacheInfo: {
           lastReplyAt: effectiveLastReplyAt || null,
           contextTokens: effectiveContextTokens || 0,
+          contextWindow: effectiveContextWindow,
           messageCount: activeSession.messages.length,
           hasRemoteSession: Boolean(activeSession.claudeSessionId),
         },
@@ -526,31 +531,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
       case "setPermissionMode": {
         const mode = String(msg.mode ?? "bypassPermissions") as PermissionMode;
-        await updatePermissionMode(mode);
+        await updateWindowPermissionMode(mode);
         this.syncState();
         break;
       }
 
       case "setModel": {
         const model = String(msg.model ?? "");
-        await this.profiles.saveProfile({
-          id: this.profiles.getActiveProfile().id,
-          model,
-        });
+        await updateWindowModel(model, this.profiles.getActiveProfile().id);
         this.syncState();
         break;
       }
 
       case "setEffort": {
         const effort = String(msg.effort ?? "") as EffortLevel;
-        await updateEffort(effort);
+        await updateWindowEffort(effort);
         this.syncState();
         break;
       }
 
       case "setChatTheme": {
         const raw = String(msg.theme ?? "claude");
-        const valid: ChatTheme[] = ["claude", "wechat", "feishu", "vscode"];
+        const valid: ChatTheme[] = ["claude", "codex", "wechat", "feishu", "vscode"];
         const theme: ChatTheme = valid.includes(raw as ChatTheme)
           ? (raw as ChatTheme)
           : "claude";
@@ -1088,6 +1090,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           }
           if (typeof partial.lastContextTokens === "number" && partial.lastContextTokens > 0) {
             session.lastContextTokens = partial.lastContextTokens;
+          }
+          if (typeof partial.lastContextWindow === "number" && partial.lastContextWindow > 0) {
+            session.lastContextWindow = partial.lastContextWindow;
           }
           const prev = this.sessions.getQuota(activeProfile.id);
           const merged: QuotaSnapshot = {
@@ -1685,12 +1690,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             <path d="M12 5v14M5 12h14"/>
           </svg>
         </button>
-        <button id="terminalBtn" class="icon-btn" title="打开原生远程 CLI 终端">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="4 17 10 11 4 5"/>
-            <line x1="12" y1="19" x2="20" y2="19"/>
-          </svg>
-        </button>
         <button id="settingsBtn" class="icon-btn" title="规则、记忆与设置中心">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3"/>
@@ -1723,6 +1722,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     <div id="permPopover" class="popover menu-popover"></div>
     <div id="modelPopover" class="popover menu-popover model-popover"></div>
+    <div id="contextPopover" class="popover menu-popover context-popover"></div>
+    <div id="toolsPopover" class="popover menu-popover tools-popover"></div>
     <div id="slashPopover" class="popover slash-popover"></div>
 
     <footer class="composer-outer">
@@ -1734,37 +1735,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         <div class="composer-bar">
           <div class="composer-bar-left">
             <button id="permBtn" class="pill-btn mode-bypass" title="切换权限模式">
-              <span id="permBtnLabel">Bypass permissions</span>
+              <span id="permBtnLabel">完全访问</span>
               <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 9l6 6 6-6"/></svg>
-            </button>
-            <button id="modelBtn" class="pill-btn" title="切换远程模型与思考强度">
-              <span id="modelBtnLabel">Default</span>
-              <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 9l6 6 6-6"/></svg>
-            </button>
-            <button id="flowToggleBtn" class="pill-btn flow-pill-btn" title="开启或收起 5 步研发流（方案 ➔ 接口 ➔ 独立审接口 ➔ 分块写代码 ➔ 独立查漏洞）">
-              <span id="flowToggleLabel">⚡ 5步流</span>
             </button>
           </div>
           <div class="composer-bar-right">
-            <button id="handoffBtn" class="icon-btn" title="压缩记忆并开新对话（由当前 AI 总结进度，省额度）" style="display:none;">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M5 12h14"/>
-                <path d="M13 5l7 7-7 7"/>
-                <path d="M5 5v14"/>
+            <button id="modelBtn" class="pill-btn model-pill-btn" title="切换远程模型与思考强度">
+              <span id="modelBtnLabel">Default</span>
+            </button>
+            <button id="contextRingBtn" class="icon-btn context-ring-btn" title="点击查看当前对话上下文占用">
+              <svg width="16" height="16" viewBox="0 0 18 18" aria-hidden="true">
+                <circle class="context-ring-track" cx="9" cy="9" r="6.5" fill="none" stroke-width="2.1"/>
+                <circle id="contextRingFill" class="context-ring-fill" cx="9" cy="9" r="6.5" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-dasharray="40.84" stroke-dashoffset="40.84" transform="rotate(-90 9 9)"/>
               </svg>
             </button>
-            <button id="pickFileBtn" class="icon-btn" title="选择本地图片或文件（也支持直接 Ctrl+V 粘贴截图或拖拽文件）">
+            <button id="toolsBtn" class="icon-btn tools-menu-btn" title="更多工具（5步流、压缩记忆开新对话、附加本地文件）">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="3" y="5" width="18" height="14" rx="2"/>
-                <circle cx="8.5" cy="10" r="1.5"/>
-                <path d="M21 15l-4.5-4.5L9 18"/>
+                <rect x="3" y="3" width="7" height="7" rx="1.5"/>
+                <rect x="14" y="3" width="7" height="7" rx="1.5"/>
+                <rect x="3" y="14" width="7" height="7" rx="1.5"/>
+                <rect x="14" y="14" width="7" height="7" rx="1.5"/>
               </svg>
-            </button>
-            <button id="attachBtn" class="icon-btn" title="引用当前文件或选中代码">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="4"/>
-                <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94"/>
-              </svg>
+              <span id="toolsActiveDot" class="tools-active-dot" style="display:none;"></span>
             </button>
             <button id="sendBtn" class="send-circle muted" title="发送 (Enter)">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">

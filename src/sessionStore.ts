@@ -82,8 +82,10 @@ export interface ChatSession {
   claudeSessionId?: string;
   /** 最近一次已注入给该会话的工作区快照指纹，用于无变化时去重 */
   lastContextHash?: string;
-  /** 当前会话最近一次远程上下文估算大小（tokens），用于超长会话预警 */
+  /** 当前会话最近一次远程上下文估算大小（tokens），用于超长会话预警与微型进度环 */
   lastContextTokens?: number;
+  /** 当前会话最近一次对应的模型上下文上限（tokens，如 200000 或 1000000） */
+  lastContextWindow?: number;
   /** 当前会话最近一次成功收到远程回复的时间戳（用于 1 小时缓存过期预警） */
   lastReplyAt?: number;
   /** 从旧会话交接过来的轻量进度摘要 */

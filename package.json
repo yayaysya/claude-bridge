@@ -49,7 +49,7 @@
       "activitybar": [
         {
           "id": "claude-bridge-sidebar",
-          "title": "DuDuNiao · 渡渡鸟",
+          "title": "DuDu",
           "icon": "media/icon.svg"
         }
       ]
@@ -59,7 +59,7 @@
         {
           "type": "webview",
           "id": "claudeBridge.chatView",
-          "name": "渡渡鸟"
+          "name": "DuDu"
         }
       ]
     },
@@ -282,12 +282,14 @@
           "type": "string",
           "enum": [
             "claude",
+            "codex",
             "wechat",
             "feishu",
             "vscode"
           ],
           "enumDescriptions": [
             "Claude 风格：温润暖炭黑画布、陶土暖橙气泡与优雅文档排版",
+            "Codex 风格：对标 OpenAI Codex VS Code 插件的极简黑白灰画布、全宽提示块、克制工具流与圆形发送按钮",
             "微信风格：经典左灰右绿聊天双气泡与微信清爽 Markdown 样式",
             "飞书风格：飞书品牌蓝、深蓝灰画布与飞书云文档高亮块/表格排版",
             "跟随 VS Code：完全贴合当前编辑器原生主题配色"

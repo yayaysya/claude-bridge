@@ -42,6 +42,50 @@ body.vscode-light[data-theme="claude"] {
   --muted: #70695e;
 }
 
+body[data-theme="codex"] {
+  --claude-orange: #f4f4f5;
+  --claude-orange-hover: #ffffff;
+  --claude-orange-soft: rgba(255, 255, 255, 0.08);
+  --claude-orange-border: rgba(255, 255, 255, 0.24);
+  --bg: #171717;
+  --card: #212121;
+  --input-bg: #2a2a2a;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --fg: #ececec;
+  --muted: #9b9b9b;
+}
+
+body[data-theme="codex"] .btn.primary {
+  color: #141414;
+}
+
+body[data-theme="codex"] .switch-wrap input:checked + .slider::before {
+  background: #141414;
+}
+
+body.vscode-light[data-theme="codex"] {
+  --claude-orange: #171717;
+  --claude-orange-hover: #2f2f2f;
+  --claude-orange-soft: rgba(0, 0, 0, 0.06);
+  --claude-orange-border: rgba(0, 0, 0, 0.22);
+  --bg: #ffffff;
+  --card: #f7f7f8;
+  --input-bg: #f0f0f2;
+  --border: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.15);
+  --fg: #171717;
+  --muted: #6e6e80;
+}
+
+body.vscode-light[data-theme="codex"] .btn.primary {
+  color: #ffffff;
+}
+
+body.vscode-light[data-theme="codex"] .switch-wrap input:checked + .slider::before {
+  background: #ffffff;
+}
+
 body[data-theme="wechat"] {
   --claude-orange: #07c160;
   --claude-orange-hover: #14cf6d;

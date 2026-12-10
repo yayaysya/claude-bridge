@@ -36,6 +36,7 @@ export function hasRuntimeDirectFallback(
 
 /** 活跃服务器档案覆盖快照（由 ProfileStore 注入，避免 WSL Machine/User settings.json 作用域冲突导致引擎和模型不同步） */
 export interface ActiveProfileOverlay {
+  id?: string;
   engine: AgentEngineType;
   sshHost: string;
   sshUser: string;
@@ -47,13 +48,23 @@ export interface ActiveProfileOverlay {
   model?: string;
 }
 
+const WINDOW_PERMISSION_MODE_KEY = "claudeBridge.windowPermissionMode";
+const WINDOW_EFFORT_KEY = "claudeBridge.windowEffort";
+const WINDOW_MODEL_BY_PROFILE_KEY = "claudeBridge.windowModelByProfile";
+
 let activeProfileResolver: (() => ActiveProfileOverlay | undefined) | undefined;
+let windowStateStore: vscode.Memento | undefined;
 
 /** 注册当前活跃服务器档案读取器，让 getBridgeConfig() 始终以 ProfileStore 活跃档案为准 */
 export function setActiveProfileResolver(
   resolver: () => ActiveProfileOverlay | undefined
 ): void {
   activeProfileResolver = resolver;
+}
+
+/** 注入当前窗口的 workspaceState，用于按窗口独立保存模型、思考强度与权限模式 */
+export function setWindowStateStore(state: vscode.Memento | undefined): void {
+  windowStateStore = state;
 }
 
 /** 注入扩展根目录路径，用于定位内置跨平台 proxyBridge.js */
@@ -91,7 +102,7 @@ export type PermissionMode =
 export type EffortLevel = "" | "low" | "medium" | "high" | "xhigh" | "max";
 
 /** 聊天面板与设置中心内置完整视觉主题 */
-export type ChatTheme = "claude" | "wechat" | "feishu" | "vscode";
+export type ChatTheme = "claude" | "codex" | "wechat" | "feishu" | "vscode";
 
 /** 插件核心运行配置 */
 export interface BridgeConfig {
@@ -218,22 +229,28 @@ export function getBridgeConfig(): BridgeConfig {
     "plan",
     "dontAsk",
   ];
+  const windowModeRaw = windowStateStore?.get<string>(WINDOW_PERMISSION_MODE_KEY);
+  const effectiveModeRaw =
+    windowModeRaw !== undefined ? windowModeRaw : permissionMode;
   const resolvedMode: PermissionMode = validModes.includes(
-    permissionMode as PermissionMode
+    effectiveModeRaw as PermissionMode
   )
-    ? (permissionMode as PermissionMode)
+    ? (effectiveModeRaw as PermissionMode)
     : "bypassPermissions";
 
   const effortRaw = readCompat<string>(cfg, legacy, "effort", "").trim();
+  const windowEffortRaw = windowStateStore?.get<string>(WINDOW_EFFORT_KEY);
+  const effectiveEffortRaw =
+    windowEffortRaw !== undefined ? windowEffortRaw.trim() : effortRaw;
   const validEfforts: EffortLevel[] = ["", "low", "medium", "high", "xhigh", "max"];
   const resolvedEffort: EffortLevel = validEfforts.includes(
-    effortRaw as EffortLevel
+    effectiveEffortRaw as EffortLevel
   )
-    ? (effortRaw as EffortLevel)
+    ? (effectiveEffortRaw as EffortLevel)
     : "";
 
   const themeRaw = readCompat<string>(cfg, legacy, "chatTheme", "claude").trim();
-  const validThemes: ChatTheme[] = ["claude", "wechat", "feishu", "vscode"];
+  const validThemes: ChatTheme[] = ["claude", "codex", "wechat", "feishu", "vscode"];
   const resolvedTheme: ChatTheme = validThemes.includes(themeRaw as ChatTheme)
     ? (themeRaw as ChatTheme)
     : "claude";
@@ -242,6 +259,14 @@ export function getBridgeConfig(): BridgeConfig {
   const resolvedEngine = normalizeEngineType(engineRaw);
 
   const active = activeProfileResolver ? activeProfileResolver() : undefined;
+  const activeProfileKey = active?.id || "default";
+  const windowModelMap = windowStateStore?.get<Record<string, string>>(
+    WINDOW_MODEL_BY_PROFILE_KEY
+  );
+  const windowModel =
+    windowModelMap && Object.prototype.hasOwnProperty.call(windowModelMap, activeProfileKey)
+      ? windowModelMap[activeProfileKey]
+      : undefined;
   const finalEngine = active ? normalizeEngineType(active.engine) : resolvedEngine;
   const finalRemoteCli = active
     ? resolveRemoteCliPath({
@@ -277,9 +302,11 @@ export function getBridgeConfig(): BridgeConfig {
     remoteClaudePath: finalRemoteCli,
     permissionMode: resolvedMode,
     model:
-      active && active.model !== undefined
-        ? active.model.trim()
-        : readCompat<string>(cfg, legacy, "model", "").trim(),
+      windowModel !== undefined
+        ? windowModel.trim()
+        : active && active.model !== undefined
+          ? active.model.trim()
+          : readCompat<string>(cfg, legacy, "model", "").trim(),
     effort: resolvedEffort,
     chatTheme: resolvedTheme,
     autoConnect: readCompat<boolean>(cfg, legacy, "autoConnect", true),
@@ -330,6 +357,46 @@ export async function updateModel(model: string): Promise<void> {
 /** 更新全局思考强度设置 */
 export async function updateEffort(effort: EffortLevel): Promise<void> {
   await updateBridgeConfigValues({ effort });
+}
+
+/** 仅更新当前窗口的权限模式（写入 workspaceState，不影响其他窗口） */
+export async function updateWindowPermissionMode(
+  mode: PermissionMode
+): Promise<void> {
+  if (!windowStateStore) {
+    await updatePermissionMode(mode);
+    return;
+  }
+  await windowStateStore.update(WINDOW_PERMISSION_MODE_KEY, mode);
+}
+
+/** 仅更新当前窗口的思考强度（写入 workspaceState，不影响其他窗口） */
+export async function updateWindowEffort(effort: EffortLevel): Promise<void> {
+  if (!windowStateStore) {
+    await updateEffort(effort);
+    return;
+  }
+  await windowStateStore.update(WINDOW_EFFORT_KEY, effort);
+}
+
+/** 仅更新当前窗口在指定服务器档案下的模型（写入 workspaceState，不影响其他窗口） */
+export async function updateWindowModel(
+  model: string,
+  profileId?: string
+): Promise<void> {
+  const trimmed = model.trim();
+  if (!windowStateStore) {
+    await updateModel(trimmed);
+    return;
+  }
+  const key = profileId || activeProfileResolver?.()?.id || "default";
+  const existing = windowStateStore.get<Record<string, string>>(
+    WINDOW_MODEL_BY_PROFILE_KEY
+  ) ?? {};
+  await windowStateStore.update(WINDOW_MODEL_BY_PROFILE_KEY, {
+    ...existing,
+    [key]: trimmed,
+  });
 }
 
 /** 更新聊天面板配色主题 */

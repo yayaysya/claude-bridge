@@ -20,6 +20,9 @@ import {
   resolveSshProxy,
   updateBridgeConfigValues,
   updateChatTheme,
+  updateWindowEffort,
+  updateWindowModel,
+  updateWindowPermissionMode,
 } from "./config";
 import { BridgeLogger } from "./logger";
 import { MemoryManager, RemoteMemoryItem } from "./memoryManager";
@@ -879,7 +882,7 @@ export class SettingsPanel {
 
       case "setChatTheme": {
         const raw = String(msg.theme ?? "claude");
-        const valid: ChatTheme[] = ["claude", "wechat", "feishu", "vscode"];
+        const valid: ChatTheme[] = ["claude", "codex", "wechat", "feishu", "vscode"];
         const theme: ChatTheme = valid.includes(raw as ChatTheme)
           ? (raw as ChatTheme)
           : "claude";
@@ -1228,6 +1231,12 @@ export class SettingsPanel {
     }
 
     await updateBridgeConfigValues(patch);
+    if (patch.permissionMode !== undefined) {
+      await updateWindowPermissionMode(patch.permissionMode);
+    }
+    if (patch.effort !== undefined) {
+      await updateWindowEffort(patch.effort);
+    }
     if (hasServerFields) {
       await this.profiles.saveProfile({
         name: raw.profileName,
@@ -1243,6 +1252,9 @@ export class SettingsPanel {
       });
     } else if (raw.model !== undefined) {
       await this.profiles.saveProfile({ model: patch.model });
+    }
+    if (patch.model !== undefined) {
+      await updateWindowModel(patch.model, this.profiles.getActiveProfile().id);
     }
     this.syncState();
 
@@ -2181,6 +2193,13 @@ export class SettingsPanel {
             <div class="theme-card-desc">暖炭黑画布 · 陶土暖橙气泡</div>
           </div>
         </button>
+        <button type="button" class="theme-card-btn" data-settings-theme="codex">
+          <span class="theme-card-dot" style="background:#171717;border:1px solid rgba(255,255,255,0.45)"></span>
+          <div>
+            <div class="theme-card-name">Codex 风格</div>
+            <div class="theme-card-desc">对标 Codex 插件 · 极简黑白灰与圆形发送键</div>
+          </div>
+        </button>
         <button type="button" class="theme-card-btn" data-settings-theme="wechat">
           <span class="theme-card-dot" style="background:#07c160"></span>
           <div>
@@ -2217,8 +2236,8 @@ export class SettingsPanel {
         <div class="field">
           <label for="permissionMode">默认权限模式</label>
           <select id="permissionMode">
-            <option value="bypassPermissions">全部允许 (Bypass)</option>
-            <option value="acceptEdits">自动改文件 (Accept Edits)</option>
+            <option value="bypassPermissions">完全访问 (Bypass)</option>
+            <option value="acceptEdits">自动编辑 (Accept Edits)</option>
             <option value="plan">只读规划 (Plan)</option>
             <option value="dontAsk">严格受限 (DontAsk)</option>
           </select>

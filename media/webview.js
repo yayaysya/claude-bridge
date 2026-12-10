@@ -302,9 +302,12 @@ import { Marked, Renderer, Tokenizer } from "marked";
   const slashPopover = document.getElementById("slashPopover");
   const cacheAlertBar = document.getElementById("cacheAlertBar");
   const workflowBar = document.getElementById("workflowBar");
-  const flowToggleBtn = document.getElementById("flowToggleBtn");
-  const flowToggleLabel = document.getElementById("flowToggleLabel");
-  const handoffBtn = document.getElementById("handoffBtn");
+  const contextRingBtn = document.getElementById("contextRingBtn");
+  const contextRingFill = document.getElementById("contextRingFill");
+  const contextPopover = document.getElementById("contextPopover");
+  const toolsBtn = document.getElementById("toolsBtn");
+  const toolsActiveDot = document.getElementById("toolsActiveDot");
+  const toolsPopover = document.getElementById("toolsPopover");
   const quotaPopover = document.getElementById("quotaPopover");
   const serverPopover = document.getElementById("serverPopover");
   const settingsPopover = document.getElementById("settingsPopover");
@@ -326,28 +329,28 @@ import { Marked, Renderer, Tokenizer } from "marked";
   const PERM_OPTIONS = [
     {
       value: "bypassPermissions",
-      short: "Bypass permissions",
-      title: "全部允许 (Bypass)",
+      short: "完全访问",
+      title: "完全访问",
       desc: "自动读写本地文件并执行命令，配合 Git 随时可撤回",
       cls: "mode-bypass",
     },
     {
       value: "acceptEdits",
-      short: "Accept edits",
-      title: "自动改文件 (Accept Edits)",
+      short: "自动编辑",
+      title: "自动编辑 (Accept Edits)",
       desc: "自动放行文件编辑，限制其他危险操作",
       cls: "mode-accept",
     },
     {
       value: "plan",
-      short: "Plan mode",
+      short: "只读规划",
       title: "只读规划 (Plan)",
       desc: "只读代码与制定方案，不改动任何文件",
       cls: "mode-plan",
     },
     {
       value: "dontAsk",
-      short: "Restricted",
+      short: "严格受限",
       title: "严格受限 (DontAsk)",
       desc: "未预先白名单的工具自动拒绝",
       cls: "mode-dontAsk",
@@ -355,21 +358,23 @@ import { Marked, Renderer, Tokenizer } from "marked";
   ];
 
   const MODEL_OPTIONS = [
-    { value: "", short: "Default", title: "Default", desc: "跟随远程 EC2 默认配置" },
-    { value: "claude-opus-5-5", short: "claude-opus-5-5", title: "claude-opus-5-5", desc: "最强推理与复杂架构分析" },
-    { value: "claude-fable-5-2[1m]", short: "claude-fable-5-2[1m]", title: "claude-fable-5-2[1m]", desc: "Fable 5.2 · 1M 超长上下文" },
-    { value: "claude-sonnet-5-5", short: "claude-sonnet-5-5", title: "claude-sonnet-5-5", desc: "日常开发速度与质量均衡" },
-    { value: "claude-haiku-5-5", short: "claude-haiku-5-5", title: "claude-haiku-5-5", desc: "极速轻量问答" },
+    { value: "", short: "Default", title: "Default", desc: "跟随远程默认配置" },
+    { value: "claude-opus-5-5", short: "Opus", title: "Opus", desc: "最强推理与复杂架构分析" },
+    { value: "claude-fable-5-2[1m]", short: "Fable", title: "Fable (1M)", desc: "Fable 5.2 · 1M 超长上下文" },
+    { value: "claude-sonnet-5-5", short: "Sonnet", title: "Sonnet", desc: "日常开发速度与质量均衡" },
+    { value: "claude-haiku-5-5", short: "Haiku", title: "Haiku", desc: "极速轻量问答" },
   ];
 
   const EFFORT_OPTIONS = [
-    { value: "", label: "Default", desc: "默认" },
-    { value: "low", label: "low", desc: "低 · 最快" },
-    { value: "medium", label: "medium", desc: "中 · 均衡" },
-    { value: "high", label: "high", desc: "高 · 深入" },
-    { value: "xhigh", label: "xhigh", desc: "超高 · 复杂" },
-    { value: "max", label: "max", desc: "极限 · 最深" },
+    { value: "", label: "默认", desc: "默认" },
+    { value: "low", label: "轻度", desc: "低 · 最快" },
+    { value: "medium", label: "均衡", desc: "中 · 均衡" },
+    { value: "high", label: "深入", desc: "高 · 深入" },
+    { value: "xhigh", label: "超高", desc: "超高 · 复杂" },
+    { value: "max", label: "极限", desc: "极限 · 最深" },
   ];
+
+  let modelPopoverMode = "slider";
 
   /** 按模型实际支持的思考强度对齐展示值（固定档位返回空；超出上限向下对齐） */
   function resolveEffectiveEffort(modelOpt, rawEffort) {
@@ -462,6 +467,12 @@ import { Marked, Renderer, Tokenizer } from "marked";
     settingsPopover.classList.toggle("open", openPopover === "settings");
     permPopover.classList.toggle("open", openPopover === "perm");
     modelPopover.classList.toggle("open", openPopover === "model");
+    if (contextPopover) {
+      contextPopover.classList.toggle("open", openPopover === "context");
+    }
+    if (toolsPopover) {
+      toolsPopover.classList.toggle("open", openPopover === "tools");
+    }
   }
 
   function closePopovers() {
@@ -475,6 +486,12 @@ import { Marked, Renderer, Tokenizer } from "marked";
     settingsPopover.classList.remove("open");
     permPopover.classList.remove("open");
     modelPopover.classList.remove("open");
+    if (contextPopover) {
+      contextPopover.classList.remove("open");
+    }
+    if (toolsPopover) {
+      toolsPopover.classList.remove("open");
+    }
   }
 
   function openRenamePopover(sessionId, currentTitle) {
@@ -578,7 +595,9 @@ import { Marked, Renderer, Tokenizer } from "marked";
       target.closest("#statusBtn") ||
       target.closest("#settingsBtn") ||
       target.closest("#permBtn") ||
-      target.closest("#modelBtn")
+      target.closest("#modelBtn") ||
+      target.closest("#toolsBtn") ||
+      target.closest("#contextRingBtn")
     ) {
       return;
     }
@@ -671,14 +690,6 @@ import { Marked, Renderer, Tokenizer } from "marked";
     });
   }
 
-  if (handoffBtn) {
-    handoffBtn.addEventListener("click", () => {
-      if (!currentState || currentState.isRunning || currentState.isHandingOff) return;
-      flushDraftNow();
-      vscode.postMessage({ type: "handoffSession" });
-    });
-  }
-
   // 微信式上滑自动加载更早聊天记录（滑近顶部自动静默加载并锚定阅读位置，不跳屏）
   messagesEl.addEventListener("scroll", () => {
     if (!currentState || !currentState.hasMoreOlder || isLoadingOlder) return;
@@ -704,13 +715,18 @@ import { Marked, Renderer, Tokenizer } from "marked";
     }
   });
   permBtn.addEventListener("click", () => togglePopover("perm"));
-  modelBtn.addEventListener("click", () => togglePopover("model"));
-  if (flowToggleBtn) {
-    flowToggleBtn.addEventListener("click", () => {
-      flushDraftNow();
-      closePopovers();
-      vscode.postMessage({ type: "workflowAction", action: "toggle" });
-    });
+  modelBtn.addEventListener("click", () => {
+    modelPopoverMode = "slider";
+    togglePopover("model");
+    if (openPopover === "model" && currentState) {
+      renderPopovers(currentState);
+    }
+  });
+  if (toolsBtn) {
+    toolsBtn.addEventListener("click", () => togglePopover("tools"));
+  }
+  if (contextRingBtn) {
+    contextRingBtn.addEventListener("click", () => togglePopover("context"));
   }
 
   statusBtn.addEventListener("click", () => {
@@ -723,24 +739,8 @@ import { Marked, Renderer, Tokenizer } from "marked";
     vscode.postMessage({ type: "newSession" });
   });
 
-  document.getElementById("terminalBtn").addEventListener("click", () => {
-    vscode.postMessage({ type: "openTerminal" });
-  });
-
   document.getElementById("settingsBtn").addEventListener("click", () => {
     togglePopover("settings");
-  });
-
-  const pickFileBtn = document.getElementById("pickFileBtn");
-  if (pickFileBtn) {
-    pickFileBtn.addEventListener("click", () => {
-      vscode.postMessage({ type: "pickFilesOrImages" });
-    });
-  }
-
-  document.getElementById("attachBtn").addEventListener("click", () => {
-    const hasSel = currentState && currentState.activeEditor && currentState.activeEditor.hasSelection;
-    vscode.postMessage({ type: hasSel ? "addSelection" : "addCurrentFile" });
   });
 
   /** 将剪贴板或拖拽进来的图片自动按 Claude 推荐尺寸（长边<=1568px）瘦身后发给后端缓存 */
@@ -1271,20 +1271,6 @@ import { Marked, Renderer, Tokenizer } from "marked";
         bodyHtml += renderBar("5 小时滚动额度", q.fiveHour);
         bodyHtml += renderBar("7 天周期额度", q.sevenDay);
       }
-
-      if (q.lastContextTokens && q.lastContextWindow) {
-        const ctxPct = Math.min(
-          100,
-          Math.round((q.lastContextTokens / q.lastContextWindow) * 1000) / 10
-        );
-        const cls = ctxPct >= 85 ? "danger" : ctxPct >= 65 ? "warn" : "";
-        bodyHtml +=
-          '<div class="quota-row">' +
-          '<div class="quota-row-top"><span class="quota-row-label">最近上下文</span><span class="quota-row-val">' +
-          formatTokens(q.lastContextTokens) + " / " + formatTokens(q.lastContextWindow) + " (" + ctxPct + "%)</span></div>" +
-          '<div class="quota-bar-track"><div class="quota-bar-fill ' + cls + '" style="width:' + Math.min(100, ctxPct) + '%"></div></div>' +
-          "</div>";
-      }
     }
 
     const quotaHeadTitle =
@@ -1308,6 +1294,7 @@ import { Marked, Renderer, Tokenizer } from "marked";
 
   const THEME_OPTIONS = [
     { value: "claude", label: "Claude", color: "#d97757" },
+    { value: "codex", label: "Codex", color: "#171717", ring: true },
     { value: "wechat", label: "微信", color: "#07c160" },
     { value: "feishu", label: "飞书", color: "#3370ff" },
     { value: "vscode", label: "跟随 VS Code", color: "#8e8e93" },
@@ -1325,7 +1312,7 @@ import { Marked, Renderer, Tokenizer } from "marked";
       const sel = t.value === activeTheme;
       return (
         '<button type="button" class="theme-chip ' + (sel ? "active" : "") + '" data-chat-theme="' + t.value + '">' +
-        '<span class="theme-dot" style="background:' + t.color + '"></span>' +
+        '<span class="theme-dot' + (t.ring ? " theme-dot-ring" : "") + '" style="background:' + t.color + '"></span>' +
         "<span>" + t.label + "</span>" +
         "</button>"
       );
@@ -1347,6 +1334,12 @@ import { Marked, Renderer, Tokenizer } from "marked";
       '<div class="setting-row-text">' +
       '<span class="setting-row-title">新机配置向导 (4 步部署)</span>' +
       '<span class="setting-row-desc">一键配置新 VPS 与免客户端网页登录画面</span>' +
+      "</div>" +
+      "</div>" +
+      '<div class="setting-row" id="openTerminalRow">' +
+      '<div class="setting-row-text">' +
+      '<span class="setting-row-title">打开原生远程 CLI 终端</span>' +
+      '<span class="setting-row-desc">首次 /mcp 授权或手动执行远程 CLI 时使用</span>' +
       "</div>" +
       "</div>" +
       '<div class="setting-row" id="openLogFileRow">' +
@@ -1385,6 +1378,13 @@ import { Marked, Renderer, Tokenizer } from "marked";
       openWizardRow.addEventListener("click", () => {
         closePopovers();
         vscode.postMessage({ type: "openSetupWizard" });
+      });
+    }
+    const openTerminalRow = document.getElementById("openTerminalRow");
+    if (openTerminalRow) {
+      openTerminalRow.addEventListener("click", () => {
+        closePopovers();
+        vscode.postMessage({ type: "openTerminal" });
       });
     }
   }
@@ -1810,14 +1810,12 @@ import { Marked, Renderer, Tokenizer } from "marked";
   function renderWorkflowBar(state) {
     if (!workflowBar) return;
     const wf = state.workflow;
-    if (flowToggleBtn && flowToggleLabel) {
-      if (wf && wf.active) {
-        flowToggleBtn.classList.add("active");
-        flowToggleLabel.textContent = "⚡ 5步流 · " + wf.step + "/5";
-      } else {
-        flowToggleBtn.classList.remove("active");
-        flowToggleLabel.textContent = "⚡ 5步流";
-      }
+    const isWfActive = Boolean(wf && wf.active);
+    if (toolsBtn) {
+      toolsBtn.classList.toggle("active", isWfActive);
+    }
+    if (toolsActiveDot) {
+      toolsActiveDot.style.display = isWfActive ? "block" : "none";
     }
 
     if (!wf || !wf.active) {
@@ -2284,7 +2282,7 @@ import { Marked, Renderer, Tokenizer } from "marked";
       });
     });
 
-    // 3. 模型 + 思考强度合并弹出菜单（随当前服务器的引擎动态切换模型列表）
+    // 3. 模型 + 思考强度弹出菜单（仿 Codex 滑块卡片 + 点击模型名切列表）
     const activeModelList =
       Array.isArray(state.modelOptions) && state.modelOptions.length > 0
         ? state.modelOptions
@@ -2304,76 +2302,169 @@ import { Marked, Renderer, Tokenizer } from "marked";
           },
         ];
 
-    const modelsHtml = displayModelOptions
-      .map((opt) => {
-        const selected = opt.value === currentModel;
-        return (
-          '<div class="menu-option ' + (selected ? "selected" : "") + '" data-model="' + escapeHtml(opt.value) + '">' +
-          '<div class="menu-opt-text">' +
-          '<span class="menu-opt-title">' + escapeHtml(opt.title) + "</span>" +
-          '<span class="menu-opt-desc">' + escapeHtml(opt.desc) + "</span>" +
-          "</div>" +
-          '<span class="menu-check">' + (selected ? "✓" : "") + "</span>" +
-          "</div>"
-        );
-      })
-      .join("");
-
     const activeModelObj =
       displayModelOptions.find((o) => o.value === currentModel) || displayModelOptions[0];
     const supportedEfforts = Array.isArray(activeModelObj && activeModelObj.supportedEfforts)
       ? activeModelObj.supportedEfforts
       : null;
 
-    let effortHtml = "";
-    if (supportedEfforts && supportedEfforts.length === 0) {
-      effortHtml =
-        '<div class="popover-divider"></div>' +
-        '<div class="effort-section">' +
-        '<div class="effort-header"><span>思考强度 (Effort)</span><span>当前模型为固定档位</span></div>' +
-        "</div>";
-    } else {
-      const visibleEfforts = EFFORT_OPTIONS.filter(
-        (opt) => !opt.value || !supportedEfforts || supportedEfforts.includes(opt.value)
-      );
-      const effectiveEffort = resolveEffectiveEffort(activeModelObj, currentEffort);
-      const activeEffortObj =
-        visibleEfforts.find((e) => e.value === effectiveEffort) || visibleEfforts[0];
-      const clampedNote =
-        currentEffort && effectiveEffort && currentEffort !== effectiveEffort
-          ? "（原 " + currentEffort + " 已对齐）"
-          : "";
-      effortHtml =
-        '<div class="popover-divider"></div>' +
-        '<div class="effort-section">' +
-        '<div class="effort-header"><span>思考强度 (Effort)</span><span>' +
-        escapeHtml(activeEffortObj.desc + clampedNote) +
-        "</span></div>" +
-        '<div class="effort-grid">' +
-        visibleEfforts.map((opt) => {
-          const selected = opt.value === effectiveEffort;
+    if (modelPopoverMode === "list") {
+      modelPopover.classList.remove("codex-slider-mode");
+      const modelsHtml = displayModelOptions
+        .map((opt) => {
+          const selected = opt.value === currentModel;
           return (
-            '<button class="effort-chip ' + (selected ? "selected" : "") + '" data-effort="' + escapeHtml(opt.value) + '" title="' + escapeHtml(opt.desc) + '">' +
-            escapeHtml(opt.label) +
-            "</button>"
+            '<div class="menu-option ' + (selected ? "selected" : "") + '" data-model="' + escapeHtml(opt.value) + '">' +
+            '<div class="menu-opt-text">' +
+            '<span class="menu-opt-title">' + escapeHtml(opt.title) + "</span>" +
+            '<span class="menu-opt-desc">' + escapeHtml(opt.desc) + "</span>" +
+            "</div>" +
+            '<span class="menu-check">' + (selected ? "✓" : "") + "</span>" +
+            "</div>"
           );
-        }).join("") +
-        "</div></div>";
+        })
+        .join("");
+
+      modelPopover.innerHTML =
+        '<div class="model-list-head">' +
+        '<button type="button" class="model-list-back" id="modelListBackBtn">‹ 返回</button>' +
+        '<span class="model-list-title">选择模型</span>' +
+        "</div>" +
+        '<div class="popover-divider"></div>' +
+        modelsHtml;
+
+      const backBtn = document.getElementById("modelListBackBtn");
+      if (backBtn) {
+        backBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          modelPopoverMode = "slider";
+          renderPopovers(currentState || state);
+        });
+      }
+      modelPopover.querySelectorAll("[data-model]").forEach((el) => {
+        el.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          modelPopoverMode = "slider";
+          vscode.postMessage({ type: "setModel", model: el.dataset.model });
+        });
+      });
+    } else {
+      modelPopover.classList.add("codex-slider-mode");
+      const isFixedTier = Boolean(supportedEfforts && supportedEfforts.length === 0);
+      const visibleEfforts = isFixedTier
+        ? []
+        : EFFORT_OPTIONS.filter(
+            (opt) => !opt.value || !supportedEfforts || supportedEfforts.includes(opt.value)
+          );
+      const effectiveEffort = resolveEffectiveEffort(activeModelObj, currentEffort);
+      const activeIdx = Math.max(
+        0,
+        visibleEfforts.findIndex((e) => e.value === effectiveEffort)
+      );
+      const activeEffortObj = visibleEfforts[activeIdx] || { label: "默认", desc: "默认" };
+      const titleLabel = isFixedTier ? "固定档位" : activeEffortObj.label;
+
+      let trackHtml = "";
+      if (isFixedTier) {
+        trackHtml = '<div class="codex-effort-fixed-note">当前模型为自动编排固定档位</div>';
+      } else {
+        const stopsHtml = visibleEfforts
+          .map((opt, idx) => {
+            const isSel = idx === activeIdx;
+            return (
+              '<button type="button" class="codex-effort-stop ' + (isSel ? "active" : "") + '" data-effort="' + escapeHtml(opt.value) + '" title="' + escapeHtml(opt.label + " · " + opt.desc) + '">' +
+              '<span class="codex-effort-dot"></span>' +
+              "</button>"
+            );
+          })
+          .join("");
+        trackHtml = '<div class="codex-effort-track">' + stopsHtml + "</div>";
+      }
+
+      modelPopover.innerHTML =
+        '<div class="codex-effort-card">' +
+        '<div class="codex-effort-title">' + escapeHtml(titleLabel) + "</div>" +
+        '<button type="button" class="codex-model-switch" id="codexModelSwitchBtn" title="点击切换模型">' +
+        "<span>" + escapeHtml(activeModelObj.short || "Default") + "</span>" +
+        '<span class="codex-model-chevron">›</span>' +
+        "</button>" +
+        trackHtml +
+        "</div>";
+
+      const switchBtn = document.getElementById("codexModelSwitchBtn");
+      if (switchBtn) {
+        switchBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          modelPopoverMode = "list";
+          renderPopovers(currentState || state);
+        });
+      }
+      modelPopover.querySelectorAll("[data-effort]").forEach((btn) => {
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          vscode.postMessage({ type: "setEffort", effort: btn.dataset.effort });
+        });
+      });
     }
 
-    modelPopover.innerHTML = modelsHtml + effortHtml;
+    // 4. 底部小工具弹出菜单（汇聚 5 步研发流、压缩记忆开新对话、附加本地文件）
+    if (toolsPopover) {
+      const wf = state.workflow;
+      const wfActive = Boolean(wf && wf.active);
+      const msgs = (state.activeSession && state.activeSession.messages) || [];
+      const totalCount =
+        typeof state.totalMessageCount === "number" ? state.totalMessageCount : msgs.length;
+      const canHandoff = totalCount >= 4 && !state.isRunning && !state.isHandingOff;
+      const handoffDesc = state.isHandingOff
+        ? "正在生成记忆摘要..."
+        : state.isRunning
+          ? "等待当前回复完成后可用"
+          : totalCount < 4
+            ? "对话满 4 条消息后可压缩省额度"
+            : "由当前 AI 总结进度并无缝开启新对话";
 
-    modelPopover.querySelectorAll("[data-model]").forEach((el) => {
-      el.addEventListener("click", () => {
-        vscode.postMessage({ type: "setModel", model: el.dataset.model });
-      });
-    });
+      toolsPopover.innerHTML =
+        '<div class="menu-option ' + (wfActive ? "selected" : "") + '" data-tool-action="workflow">' +
+        '<div class="menu-opt-text">' +
+        '<span class="menu-opt-title">⚡ 5 步研发流' + (wfActive ? "（进行中 " + wf.step + "/5）" : "") + "</span>" +
+        '<span class="menu-opt-desc">' +
+        (wfActive ? "点击收起/关闭当前 5 步流面板" : "方案 ➔ 接口 ➔ 审接口 ➔ 分块写代码 ➔ 查漏洞") +
+        "</span>" +
+        "</div>" +
+        '<span class="menu-check">' + (wfActive ? "✓" : "") + "</span>" +
+        "</div>" +
+        '<div class="menu-option ' + (canHandoff ? "" : "disabled") + '" data-tool-action="handoff">' +
+        '<div class="menu-opt-text">' +
+        '<span class="menu-opt-title">压缩记忆开启新对话</span>' +
+        '<span class="menu-opt-desc">' + escapeHtml(handoffDesc) + "</span>" +
+        "</div>" +
+        "</div>" +
+        '<div class="popover-divider"></div>' +
+        '<div class="menu-option" data-tool-action="pickFile">' +
+        '<div class="menu-opt-text">' +
+        '<span class="menu-opt-title">选择本地图片 / 文件</span>' +
+        '<span class="menu-opt-desc">也可直接 Ctrl+V 粘贴截图或拖拽进输入框</span>' +
+        "</div>" +
+        "</div>";
 
-    modelPopover.querySelectorAll("[data-effort]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        vscode.postMessage({ type: "setEffort", effort: btn.dataset.effort });
+      toolsPopover.querySelectorAll("[data-tool-action]").forEach((el) => {
+        el.addEventListener("click", () => {
+          if (el.classList.contains("disabled")) return;
+          const act = el.dataset.toolAction;
+          closePopovers();
+          if (act === "workflow") {
+            flushDraftNow();
+            vscode.postMessage({ type: "workflowAction", action: "toggle" });
+          } else if (act === "handoff") {
+            if (!currentState || currentState.isRunning || currentState.isHandingOff) return;
+            flushDraftNow();
+            vscode.postMessage({ type: "handoffSession" });
+          } else if (act === "pickFile") {
+            vscode.postMessage({ type: "pickFilesOrImages" });
+          }
+        });
       });
-    });
+    }
   }
 
   function startTabInlineRename(sessionId, currentTitle) {
@@ -2508,6 +2599,48 @@ import { Marked, Renderer, Tokenizer } from "marked";
     }
   }
 
+  /** 更新底部输入框右下角的当前对话上下文微型圆环进度（仿 Codex 插件） */
+  function updateContextRing(state) {
+    if (!contextRingBtn || !contextRingFill) return;
+    const info = (state && state.sessionCacheInfo) || {};
+    const tokens = Number(info.contextTokens) || 0;
+    const win = Number(info.contextWindow) || 200000;
+    const pct = tokens > 0 ? Math.min(100, Math.round((tokens / win) * 1000) / 10) : 0;
+    const circumference = 2 * Math.PI * 6.5;
+    const visiblePct = tokens > 0 ? Math.max(pct, 3) : 0;
+    const offset = circumference * (1 - visiblePct / 100);
+    contextRingFill.setAttribute("stroke-dasharray", circumference.toFixed(2));
+    contextRingFill.setAttribute("stroke-dashoffset", offset.toFixed(2));
+    contextRingBtn.classList.toggle("warn", pct >= 65 && pct < 85);
+    contextRingBtn.classList.toggle("danger", pct >= 85);
+    contextRingBtn.title =
+      tokens > 0
+        ? "当前对话上下文：" + formatTokens(tokens) + " / " + formatTokens(win) + " (" + pct + "%)"
+        : "当前对话上下文：0%（新对话）";
+
+    if (contextPopover) {
+      const remainPct = Math.max(0, Math.round((100 - pct) * 10) / 10);
+      const msgCount = Number(info.messageCount) || 0;
+      const barCls = pct >= 85 ? "danger" : pct >= 65 ? "warn" : "";
+      const valText =
+        tokens > 0
+          ? formatTokens(tokens) + " / " + formatTokens(win) + " (" + pct + "%)"
+          : "0 / " + formatTokens(win) + " (0%)";
+      const subText =
+        tokens > 0
+          ? "当前对话已累计 " + msgCount + " 条消息 · 剩余空间 " + remainPct + "%"
+          : "新对话，发送消息后自动统计当前会话上下文";
+      contextPopover.innerHTML =
+        '<div class="context-pop-head">' +
+        '<span class="context-pop-title">当前对话上下文</span>' +
+        '<span class="context-pop-pct">' + pct + "%</span>" +
+        "</div>" +
+        '<div class="context-pop-val">' + escapeHtml(valText) + "</div>" +
+        '<div class="quota-bar-track"><div class="quota-bar-fill ' + barCls + '" style="width:' + Math.min(100, pct) + '%"></div></div>' +
+        '<div class="context-pop-sub">' + escapeHtml(subText) + "</div>";
+    }
+  }
+
   function render(state) {
     applyChatTheme(state.chatTheme || "claude");
     renderTabStrip(state);
@@ -2566,7 +2699,10 @@ import { Marked, Renderer, Tokenizer } from "marked";
       activeModelList.find((m) => m.value === (state.model || "")) ||
       (state.model ? { short: state.model } : activeModelList[0]);
     const effectiveEffort = resolveEffectiveEffort(activeModel, state.effort || "");
-    const effortSuffix = effectiveEffort ? " · " + effectiveEffort : "";
+    const effortObj = effectiveEffort
+      ? EFFORT_OPTIONS.find((e) => e.value === effectiveEffort)
+      : null;
+    const effortSuffix = effortObj ? " " + effortObj.label : "";
     modelBtnLabel.textContent = activeModel.short + effortSuffix;
 
     if (promptInput) {
@@ -2594,17 +2730,10 @@ import { Marked, Renderer, Tokenizer } from "marked";
     }
 
     updateSendVisual();
+    updateContextRing(state);
     renderPopovers(state);
     renderCacheAlert(state);
     renderWorkflowBar(state);
-
-    const msgs = (state.activeSession && state.activeSession.messages) || [];
-    const totalCount =
-      typeof state.totalMessageCount === "number" ? state.totalMessageCount : msgs.length;
-    if (handoffBtn) {
-      handoffBtn.style.display = totalCount >= 4 ? "inline-flex" : "none";
-      handoffBtn.disabled = Boolean(state.isRunning || state.isHandingOff);
-    }
 
     // 输入框顶部：当前项目与 Git 分支徽标 + 附件芯片 + 当前活动文件一键引用
     let ctxHtml = "";
@@ -2718,6 +2847,7 @@ import { Marked, Renderer, Tokenizer } from "marked";
       );
     };
 
+    const msgs = (state.activeSession && state.activeSession.messages) || [];
     const curSid = (state.activeSession && state.activeSession.id) || "";
     const startIdx = typeof state.loadedStartIndex === "number" ? state.loadedStartIndex : 0;
     const hasMoreOlder = Boolean(state.hasMoreOlder);
@@ -2761,7 +2891,7 @@ import { Marked, Renderer, Tokenizer } from "marked";
       messagesEl.innerHTML =
         '<div class="welcome">' +
         '<div class="welcome-logo ' + brand.kind + '">' + brand.icon + "</div>" +
-        "<h2>DuDuNiao · 渡渡鸟</h2>" +
+        "<h2>DuDu</h2>" +
         '<div class="welcome-sub">代码留在本地，AI 推理通过加密专线运行于远程服务器</div>' +
         '<div class="ws-badge"><span class="dot ' + escapeHtml(st) + '"></span>' + wsInner + "</div>" +
         '<div class="prompts-list">' +

@@ -37,10 +37,10 @@ export type ClaudeRunHandle = AgentRunHandle;
 /** Claude Code 常用模型预选项 */
 export const CLAUDE_PRESET_MODELS: EngineModelOption[] = [
   { value: "", short: "Default", title: "Default", desc: "跟随远程 EC2 默认配置" },
-  { value: "claude-opus-5-5", short: "claude-opus-5-5", title: "claude-opus-5-5", desc: "最强推理与复杂架构分析" },
-  { value: "claude-fable-5-2[1m]", short: "claude-fable-5-2[1m]", title: "claude-fable-5-2[1m]", desc: "Fable 5.2 · 1M 超长上下文" },
-  { value: "claude-sonnet-5-5", short: "claude-sonnet-5-5", title: "claude-sonnet-5-5", desc: "日常开发速度与质量均衡" },
-  { value: "claude-haiku-5-5", short: "claude-haiku-5-5", title: "claude-haiku-5-5", desc: "极速轻量问答" },
+  { value: "claude-opus-5-5", short: "Opus", title: "Opus", desc: "最强推理与复杂架构分析" },
+  { value: "claude-fable-5-2[1m]", short: "Fable", title: "Fable (1M)", desc: "Fable 5.2 · 1M 超长上下文" },
+  { value: "claude-sonnet-5-5", short: "Sonnet", title: "Sonnet", desc: "日常开发速度与质量均衡" },
+  { value: "claude-haiku-5-5", short: "Haiku", title: "Haiku", desc: "极速轻量问答" },
 ];
 
 const CLAUDE_REMOTE_DISALLOWED_TOOLS = [

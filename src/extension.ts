@@ -3,7 +3,11 @@ import * as vscode from "vscode";
 import { BridgeManager, BridgeState } from "./bridgeManager";
 import { ChatViewProvider, CodeReviewInput } from "./chatViewProvider";
 import { ClaudeClient } from "./claudeClient";
-import { getBridgeConfig, setExtensionRootPath } from "./config";
+import {
+  getBridgeConfig,
+  setExtensionRootPath,
+  setWindowStateStore,
+} from "./config";
 import { ContextAttachment, SessionStore } from "./sessionStore";
 import { TerminalManager } from "./terminalManager";
 import { RulesSyncManager } from "./rulesSync";
@@ -20,6 +24,7 @@ let terminalManager: TerminalManager | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
   setExtensionRootPath(context.extensionPath);
+  setWindowStateStore(context.workspaceState);
   const outputChannel = vscode.window.createOutputChannel("DuDuNiao · 渡渡鸟");
   const logger = new BridgeLogger(outputChannel);
   const profileStore = new ProfileStore(context.workspaceState);
