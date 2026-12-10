@@ -1,4 +1,93 @@
 import { Marked, Renderer, Tokenizer } from "marked";
+import hljs from "highlight.js/lib/core";
+import langC from "highlight.js/lib/languages/c";
+import langCpp from "highlight.js/lib/languages/cpp";
+import langPython from "highlight.js/lib/languages/python";
+import langBash from "highlight.js/lib/languages/bash";
+import langJs from "highlight.js/lib/languages/javascript";
+import langTs from "highlight.js/lib/languages/typescript";
+import langJson from "highlight.js/lib/languages/json";
+import langYaml from "highlight.js/lib/languages/yaml";
+import langXml from "highlight.js/lib/languages/xml";
+import langCss from "highlight.js/lib/languages/css";
+import langDiff from "highlight.js/lib/languages/diff";
+import langCmake from "highlight.js/lib/languages/cmake";
+import langMakefile from "highlight.js/lib/languages/makefile";
+import langMarkdown from "highlight.js/lib/languages/markdown";
+import langSql from "highlight.js/lib/languages/sql";
+import langIni from "highlight.js/lib/languages/ini";
+import langRust from "highlight.js/lib/languages/rust";
+import langGo from "highlight.js/lib/languages/go";
+
+hljs.registerLanguage("c", langC);
+hljs.registerLanguage("cpp", langCpp);
+hljs.registerLanguage("python", langPython);
+hljs.registerLanguage("bash", langBash);
+hljs.registerLanguage("javascript", langJs);
+hljs.registerLanguage("typescript", langTs);
+hljs.registerLanguage("json", langJson);
+hljs.registerLanguage("yaml", langYaml);
+hljs.registerLanguage("xml", langXml);
+hljs.registerLanguage("css", langCss);
+hljs.registerLanguage("diff", langDiff);
+hljs.registerLanguage("cmake", langCmake);
+hljs.registerLanguage("makefile", langMakefile);
+hljs.registerLanguage("markdown", langMarkdown);
+hljs.registerLanguage("sql", langSql);
+hljs.registerLanguage("ini", langIni);
+hljs.registerLanguage("rust", langRust);
+hljs.registerLanguage("go", langGo);
+
+const HLJS_LANG_ALIASES = {
+  c: "c",
+  h: "c",
+  cpp: "cpp",
+  "c++": "cpp",
+  cc: "cpp",
+  cxx: "cpp",
+  hpp: "cpp",
+  hxx: "cpp",
+  py: "python",
+  python: "python",
+  sh: "bash",
+  bash: "bash",
+  zsh: "bash",
+  shell: "bash",
+  js: "javascript",
+  jsx: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  javascript: "javascript",
+  ts: "typescript",
+  tsx: "typescript",
+  typescript: "typescript",
+  json: "json",
+  jsonc: "json",
+  yml: "yaml",
+  yaml: "yaml",
+  html: "xml",
+  htm: "xml",
+  xml: "xml",
+  svg: "xml",
+  css: "css",
+  diff: "diff",
+  patch: "diff",
+  cmake: "cmake",
+  make: "makefile",
+  mk: "makefile",
+  makefile: "makefile",
+  md: "markdown",
+  markdown: "markdown",
+  sql: "sql",
+  ini: "ini",
+  toml: "ini",
+  conf: "ini",
+  cfg: "ini",
+  rs: "rust",
+  rust: "rust",
+  go: "go",
+  golang: "go",
+};
 
 (function () {
   const vscode = acquireVsCodeApi();
@@ -140,10 +229,24 @@ import { Marked, Renderer, Tokenizer } from "marked";
     return "<code>" + escapeHtml(rawText) + "</code>";
   };
 
+  function highlightCode(code, lang) {
+    const rawLang = String(lang || "").trim().toLowerCase().split(/\s+/)[0];
+    const mapped = HLJS_LANG_ALIASES[rawLang];
+    if (!mapped) {
+      return escapeHtml(code);
+    }
+    try {
+      return hljs.highlight(code, { language: mapped, ignoreIllegals: true }).value;
+    } catch {
+      return escapeHtml(code);
+    }
+  }
+
   mdRenderer.code = function (token) {
     const lang = (token.lang || "text").trim();
     const code = token.text ?? "";
     const encoded = encodeURIComponent(code);
+    const highlighted = highlightCode(code, lang);
     const isHtmlCode =
       /^html?$/i.test(lang) ||
       (lang === "text" && /^\s*(?:<!doctype\s+html|<html\b)/i.test(code));
@@ -154,15 +257,15 @@ import { Marked, Renderer, Tokenizer } from "marked";
       : "";
     return (
       '<div class="code-block">' +
-      '<div class="code-head"><span>' +
+      '<div class="code-head"><span class="code-lang">' +
       escapeHtml(lang) +
       '</span><div class="code-head-actions">' +
       previewBtn +
       '<button class="copy-btn" data-copy="' +
       encoded +
       '">Copy</button></div></div>' +
-      "<pre><code>" +
-      escapeHtml(code) +
+      '<pre><code class="hljs">' +
+      highlighted +
       "</code></pre></div>"
     );
   };

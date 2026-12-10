@@ -125,14 +125,15 @@ body[data-theme="codex"] {
   --md-code-bg: rgba(255, 255, 255, 0.08);
   --md-code-fg: #e8e8ea;
   --md-code-border: rgba(255, 255, 255, 0.08);
-  --md-codeblock-bg: #0f0f0f;
-  --md-codeblock-head: #1a1a1a;
+  --md-codeblock-bg: #111215;
+  --md-codeblock-head: #1e2026;
   --md-quote-bg: rgba(255, 255, 255, 0.03);
   --md-quote-border: rgba(255, 255, 255, 0.22);
   --md-quote-fg: #b4b4b4;
-  --md-table-head: #1f1f1f;
-  --md-table-zebra: rgba(255, 255, 255, 0.02);
-  --md-table-hover: rgba(255, 255, 255, 0.05);
+  --md-table-bg: #1d1e22;
+  --md-table-head: #272930;
+  --md-table-zebra: rgba(255, 255, 255, 0.035);
+  --md-table-hover: rgba(255, 255, 255, 0.075);
   --md-ref-bg: rgba(255, 255, 255, 0.06);
   --md-ref-border: rgba(255, 255, 255, 0.14);
   --md-ref-hover: rgba(255, 255, 255, 0.12);
@@ -151,10 +152,11 @@ body[data-theme="codex"] .chat-tab.pinned.active {
 }
 
 body[data-theme="codex"] .msg-user-card {
-  align-self: stretch;
-  max-width: 100%;
-  border-radius: 10px;
-  padding: 9px 12px 7px;
+  align-self: flex-end;
+  max-width: 78%;
+  border: none;
+  border-radius: 16px;
+  padding: 10px 14px 8px;
   box-shadow: none;
 }
 
@@ -314,14 +316,15 @@ body.vscode-light[data-theme="codex"] {
   --md-code-bg: #f1f1f3;
   --md-code-fg: #171717;
   --md-code-border: rgba(0, 0, 0, 0.08);
-  --md-codeblock-bg: #f7f7f8;
-  --md-codeblock-head: #efefef;
+  --md-codeblock-bg: #f6f7f9;
+  --md-codeblock-head: #ebedf0;
   --md-quote-bg: #f7f7f8;
   --md-quote-border: rgba(0, 0, 0, 0.2);
   --md-quote-fg: #52525b;
-  --md-table-head: #f4f4f5;
-  --md-table-zebra: rgba(0, 0, 0, 0.018);
-  --md-table-hover: rgba(0, 0, 0, 0.04);
+  --md-table-bg: #ffffff;
+  --md-table-head: #f0f1f4;
+  --md-table-zebra: rgba(0, 0, 0, 0.026);
+  --md-table-hover: rgba(0, 0, 0, 0.055);
   --md-ref-bg: rgba(0, 0, 0, 0.045);
   --md-ref-border: rgba(0, 0, 0, 0.12);
   --md-ref-hover: rgba(0, 0, 0, 0.09);
@@ -2305,31 +2308,43 @@ details.tools-folded-group[open] > summary.tools-folded-summary .fold-chevron {
   width: 100%;
   overflow-x: auto;
   margin: 10px 0;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--md-table-bg, var(--surface));
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
 }
 
 .md table {
   width: 100%;
   border-collapse: collapse;
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.55;
 }
 
 .md thead th {
   text-align: left;
   font-weight: 600;
-  padding: 7px 10px;
+  padding: 8px 11px;
   background: var(--md-table-head);
   border-bottom: 1px solid var(--border-strong);
+  border-right: 1px solid var(--border);
   white-space: nowrap;
   color: var(--md-heading);
 }
 
+.md thead th:last-child {
+  border-right: none;
+}
+
 .md tbody td {
-  padding: 6px 10px;
+  padding: 7px 11px;
   border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
   vertical-align: top;
+}
+
+.md tbody td:last-child {
+  border-right: none;
 }
 
 .md tbody tr:nth-child(even) td {
@@ -2369,11 +2384,12 @@ details.tools-folded-group[open] > summary.tools-folded-summary .fold-chevron {
 }
 
 .code-block {
-  margin: 9px 0;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  margin: 10px 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
   overflow: hidden;
   background: var(--md-codeblock-bg);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
 }
 
 .code-head {
@@ -2381,11 +2397,20 @@ details.tools-folded-group[open] > summary.tools-folded-summary .fold-chevron {
   justify-content: space-between;
   align-items: center;
   gap: 8px;
-  padding: 5px 10px;
+  padding: 6px 11px;
   font-size: 11px;
   color: var(--muted);
   background: var(--md-codeblock-head);
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.code-lang {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--fg);
+  opacity: 0.78;
 }
 
 .code-head-actions {
@@ -2434,6 +2459,138 @@ details.tools-folded-group[open] > summary.tools-folded-summary .fold-chevron {
   border: none;
   color: inherit;
   padding: 0;
+}
+
+/* 代码块语法高亮（深色对标 VS Code Dark+，浅色对标 VS Code Light+） */
+.hljs {
+  color: var(--fg);
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: #6a9955;
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-subst {
+  color: #569cd6;
+}
+
+.hljs-meta,
+.hljs-meta .hljs-keyword {
+  color: #c586c0;
+}
+
+.hljs-type,
+.hljs-built_in,
+.hljs-class .hljs-title,
+.hljs-title.class_,
+.hljs-title.class_.inherited__ {
+  color: #4ec9b0;
+}
+
+.hljs-title.function_,
+.hljs-function .hljs-title,
+.hljs-section {
+  color: #dcdcaa;
+}
+
+.hljs-string,
+.hljs-meta .hljs-string,
+.hljs-regexp,
+.hljs-template-variable {
+  color: #ce9178;
+}
+
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet {
+  color: #b5cea8;
+}
+
+.hljs-attr,
+.hljs-attribute,
+.hljs-variable,
+.hljs-params,
+.hljs-property {
+  color: #9cdcfe;
+}
+
+.hljs-tag,
+.hljs-name {
+  color: #569cd6;
+}
+
+.hljs-addition {
+  color: #7ee787;
+  background: rgba(63, 185, 80, 0.14);
+  display: inline-block;
+  width: 100%;
+}
+
+.hljs-deletion {
+  color: #ffa198;
+  background: rgba(248, 81, 73, 0.14);
+  display: inline-block;
+  width: 100%;
+}
+
+body.vscode-light .hljs-comment,
+body.vscode-light .hljs-quote {
+  color: #008000;
+}
+
+body.vscode-light .hljs-keyword,
+body.vscode-light .hljs-selector-tag,
+body.vscode-light .hljs-literal,
+body.vscode-light .hljs-tag,
+body.vscode-light .hljs-name {
+  color: #0000ff;
+}
+
+body.vscode-light .hljs-meta,
+body.vscode-light .hljs-meta .hljs-keyword {
+  color: #af00db;
+}
+
+body.vscode-light .hljs-type,
+body.vscode-light .hljs-built_in,
+body.vscode-light .hljs-title.class_ {
+  color: #267f99;
+}
+
+body.vscode-light .hljs-title.function_,
+body.vscode-light .hljs-section {
+  color: #795e26;
+}
+
+body.vscode-light .hljs-string,
+body.vscode-light .hljs-meta .hljs-string {
+  color: #a31515;
+}
+
+body.vscode-light .hljs-number {
+  color: #098658;
+}
+
+body.vscode-light .hljs-attr,
+body.vscode-light .hljs-attribute,
+body.vscode-light .hljs-variable,
+body.vscode-light .hljs-property {
+  color: #001080;
+}
+
+body.vscode-light .hljs-addition {
+  color: #116329;
+  background: rgba(46, 160, 67, 0.14);
+}
+
+body.vscode-light .hljs-deletion {
+  color: #82071e;
+  background: rgba(248, 81, 73, 0.14);
 }
 
 .streaming-indicator {
