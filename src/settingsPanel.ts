@@ -749,11 +749,32 @@ export class SettingsPanel {
         break;
       }
 
+      case "disconnect": {
+        this.bridge.disconnect();
+        this.syncState();
+        void this.panel.webview.postMessage({
+          type: "toast",
+          ok: true,
+          message: "已手动断开连接，并已暂停自动重连。",
+        });
+        break;
+      }
+
       case "deleteProfile": {
         const pid = String(msg.profileId ?? "");
+        const wasActive = this.profiles.getActiveProfile().id === pid;
+        const wasManualDisconnected = this.bridge.isManualDisconnected();
         const res = await this.profiles.deleteProfile(pid);
         if (this.wizardTargetProfileId === pid) {
           this.wizardTargetProfileId = this.profiles.getActiveProfile().id;
+        }
+        if (res.ok && wasActive) {
+          const nextActive = res.active;
+          if (!wasManualDisconnected && nextActive.sshHost && nextActive.sshKeyPath) {
+            await this.bridge.connect(true);
+          } else {
+            this.bridge.disconnect();
+          }
         }
         this.syncState();
         void this.panel.webview.postMessage({
@@ -1669,6 +1690,7 @@ export class SettingsPanel {
       </div>
       <div class="head-actions">
         <span id="bridgeBadge" class="status-badge"><span class="dot"></span><span>检测中</span></span>
+        <button id="disconnectBtn" class="btn secondary" type="button" style="display:none;" title="断开当前 SSH 隧道并停止自动重连">断开连接</button>
         <button id="saveBtn" class="btn secondary">仅保存</button>
         <button id="saveReconnectBtn" class="btn primary">保存并重连</button>
       </div>

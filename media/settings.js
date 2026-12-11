@@ -609,6 +609,12 @@
     };
   }
 
+  if ($("disconnectBtn")) {
+    $("disconnectBtn").addEventListener("click", () => {
+      vscode.postMessage({ type: "disconnect" });
+    });
+  }
+
   $("saveBtn").addEventListener("click", () => {
     if (serverSubView === "detail") {
       vscode.postMessage({
@@ -1167,9 +1173,18 @@
       // 状态徽标
       const st = p.bridge?.status || "disconnected";
       const label =
-        st === "connected" ? "已连接" : st === "connecting" ? "连接中..." : st === "error" ? "已断开" : "未连接";
+        st === "connected"
+          ? "已连接"
+          : st === "connecting"
+            ? "连接中..."
+            : st === "error"
+              ? "连接异常"
+              : "已断开";
       bridgeBadge.innerHTML = '<span class="dot ' + escapeHtml(st) + '"></span><span>' + label + "</span>";
       bridgeBadge.title = p.bridge?.detail || "";
+      if ($("disconnectBtn")) {
+        $("disconnectBtn").style.display = st === "disconnected" ? "none" : "inline-flex";
+      }
 
       // 填充服务器档案与表单（常规页显示聊天活跃机，向导页独立显示向导目标机）
       const actProf = p.activeProfile || null;

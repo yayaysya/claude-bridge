@@ -1515,11 +1515,20 @@ const HLJS_LANG_ALIASES = {
       })
       .join("");
 
+    const bridgeStatus = (state.bridge && state.bridge.status) || "disconnected";
+    const reconnectLabel =
+      bridgeStatus === "disconnected" ? "重新连接当前服务器" : "刷新重连当前服务器";
+    const disconnectRowHtml =
+      bridgeStatus !== "disconnected"
+        ? '<div class="setting-row" id="srvDisconnectRow"><div class="setting-row-text"><span class="setting-row-title">断开当前连接</span><span class="setting-row-desc">断开隧道并停止自动重连</span></div></div>'
+        : "";
+
     serverPopover.innerHTML =
       '<div class="popover-header"><span>切换远程服务器</span><span>' + profiles.length + "</span></div>" +
       listHtml +
       '<div class="popover-divider"></div>' +
-      '<div class="setting-row" id="srvReconnectRow"><div class="setting-row-text"><span class="setting-row-title">刷新重连当前服务器</span></div></div>' +
+      '<div class="setting-row" id="srvReconnectRow"><div class="setting-row-text"><span class="setting-row-title">' + reconnectLabel + "</span></div></div>" +
+      disconnectRowHtml +
       '<div class="setting-row" id="srvManageRow"><div class="setting-row-text"><span class="setting-row-title">管理 / 新增服务器...</span></div></div>';
 
     serverPopover.querySelectorAll("[data-switch-profile]").forEach((el) => {
@@ -1538,6 +1547,13 @@ const HLJS_LANG_ALIASES = {
       reconRow.addEventListener("click", () => {
         closePopovers();
         vscode.postMessage({ type: "connect", force: true });
+      });
+    }
+    const discRow = document.getElementById("srvDisconnectRow");
+    if (discRow) {
+      discRow.addEventListener("click", () => {
+        closePopovers();
+        vscode.postMessage({ type: "disconnect" });
       });
     }
     const manageRow = document.getElementById("srvManageRow");
@@ -2781,12 +2797,12 @@ const HLJS_LANG_ALIASES = {
     } else if (st === "connecting") {
       statusText.textContent = "连接中...";
     } else if (st === "error") {
-      statusText.textContent = "已断开";
+      statusText.textContent = "连接异常";
     } else {
-      statusText.textContent = "未连接";
+      statusText.textContent = "已断开";
     }
     statusBtn.title =
-      (pName ? pName + " · " : "") + (state.bridge.detail || "") + "（点击切换服务器或重连）";
+      (pName ? pName + " · " : "") + (state.bridge.detail || "") + "（点击切换服务器、断开或重连）";
 
     // 底部权限/模型胶囊（始终保持用户自选权限，不强行覆盖，确保全工程搜索畅通且命中缓存）
     const activePerm = PERM_OPTIONS.find((p) => p.value === state.permissionMode) || PERM_OPTIONS[0];

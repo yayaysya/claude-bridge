@@ -85,16 +85,16 @@ export function activate(context: vscode.ExtensionContext): void {
         statusBar.tooltip = state.detail;
         break;
       case "error":
-        statusBar.text = `$(error) ${profileName}: 已断开`;
+        statusBar.text = `$(error) ${profileName}: 连接异常`;
         statusBar.backgroundColor = new vscode.ThemeColor(
           "statusBarItem.errorBackground"
         );
         statusBar.tooltip = `${state.detail}\n点击重连或查看诊断日志`;
         break;
       default:
-        statusBar.text = `$(debug-disconnect) ${profileName}: 未连接`;
+        statusBar.text = `$(debug-disconnect) ${profileName}: ${state.detail.includes("手动断开") ? "已断开" : "未连接"}`;
         statusBar.backgroundColor = undefined;
-        statusBar.tooltip = "点击一键连接本地 DevSpace 与远程 Claude";
+        statusBar.tooltip = `${state.detail || "点击一键连接本地 DevSpace 与远程 Claude"}\n点击打开渡渡鸟快捷菜单`;
         break;
     }
   };
@@ -118,6 +118,7 @@ export function activate(context: vscode.ExtensionContext): void {
       prevBridgeStatus = st.status;
     }),
     profileStore.onDidChangeActiveProfile(() => {
+      bridgeManager?.stopTunnelIfTargetChanged(getBridgeConfig());
       updateStatusBar(bridgeManager!.getState());
     })
   );
