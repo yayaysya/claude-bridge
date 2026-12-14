@@ -116,11 +116,63 @@ exit 1`);
   }
 });
 
-test("未收到远程回执时不显示已停止", async () => {
+test("未收到远程回执时不显示已停止", async (t) => {
+  const original = fs.readFileSync(path.join(dir, "ssh"));
+  t.after(() => fixture("ssh", original));
   fixture("ssh", "#!/bin/bash\ncat >/dev/null\nexit 255\n");
   const { handle, assistantMsg } = run("exit 0");
   client.abort();
   await handle.promise;
   assert.match(assistantMsg.text, /未确认远程任务/);
   assert.equal(assistantMsg.meta.isError, true);
+});
+
+test("手机文字和图片独立发送，不使用或清空电脑草稿，保留并发保护", async () => {
+  const view = Object.create(ChatViewProvider.prototype);
+  const draft = [{type:"file",filePath:"desktop.txt"}];
+  const session = {draftText:"电脑草稿",draftAttachments:draft,messages:[]};
+  view.taskState = "idle";
+  view.sessions = {getActiveSession:()=>session,save(){}};
+  view.bridge = {getState:()=>({status:"connected"})};
+  view.claude = {isRunning:()=>false};
+  view.syncState = () => {};
+  view.isColdLongSession = () => false;
+  view.executeAssistantTurn = async () => {};
+  ChatViewProvider.IMAGE_CACHE_DIR = dir;
+  assert.equal(view.phoneCommand("send","手机文字"),"");
+  assert.equal(view.phoneCommand("send","重复"),"当前任务还未结束");
+  await delay(0);
+  assert.equal(session.messages[0].attachments,undefined);
+  const bytes = Buffer.from([255,216,255,217]);
+  assert.equal(view.phoneCommand("send","",bytes),"");
+  await delay(0);
+  const photo = session.messages[2];
+  assert.equal(photo.attachments.length,1);
+  assert.equal(photo.attachments[0].mimeType,"image/jpeg");
+  assert.deepEqual(fs.readFileSync(photo.attachments[0].filePath),bytes);
+  assert.equal(session.draftText,"电脑草稿");
+  assert.equal(session.draftAttachments,draft);
+  await view.handleWebviewMessage({type:"send",text:session.draftText});
+  assert.deepEqual(session.messages[4].attachments,draft);
+  assert.equal(session.draftText,"");
+  assert.deepEqual(session.draftAttachments,[]);
+});
+
+test("大图和文字经模拟 SSH 完整到达命令行输入", async () => {
+  const input = path.join(dir, "image-input.json");
+  cfg.remoteClaudePath = fixture("photo-cli", `#!/bin/bash
+cat > "${input}"
+echo '{"type":"result","result":"已收到图片"}'`);
+  const assistantMsg = { text: "" };
+  const base64 = Buffer.alloc(384000, 123).toString("base64");
+  const handle = client.runTurn({
+    cfg, prompt:"查看截图", assistantMsg, callbacks:{ onSessionId() {}, onUpdate() {} },
+    images:[{label:"手机图片.jpg",mimeType:"image/jpeg",base64}],
+  });
+  await handle.promise;
+  assert.equal(assistantMsg.text, "已收到图片");
+  const { content } = JSON.parse(fs.readFileSync(input, "utf8")).message;
+  assert.equal(content[0].source.media_type,"image/jpeg");
+  assert.equal(content[0].source.data,base64);
+  assert.deepEqual(content[1],{type:"text",text:"查看截图"});
 });

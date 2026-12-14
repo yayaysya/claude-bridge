@@ -15,6 +15,7 @@ interface Peer {
   key: Buffer;
   lastPoll: number;
   lastState?: string;
+  image?: { version: string; hash: string; chunks: string[] };
 }
 
 function identity(): string {
@@ -241,16 +242,49 @@ export class PhoneLink {
       return this.reply(peer, "revoked");
     }
     if (op === "poll" || op === "request") {
+      const previous = this.peers.get(phone);
+      if (previous?.nonce === nonce) peer.image = previous.image;
       this.peers.set(phone, peer);
       return this.sync(peer, true);
     }
-    if (op !== "send" && op !== "stop") return;
-    if (this.peers.get(phone)?.nonce !== nonce) return;
-    if (!this.refreshVersion()) return;
-    if (command.version !== this.version) return this.sync(peer, true, "任务已变化，请核对电脑状态");
+    if (op !== "send" && op !== "stop" && op !== "image") return;
+    const active = this.peers.get(phone);
+    if (!active || active.nonce !== nonce || !this.refreshVersion()) return;
+    if (command.version !== this.version) {
+      if (op !== "image" && typeof command.version === "string" && command.version.length === 36) {
+        this.sync(peer, true, "任务已变化，请核对电脑状态", command.version);
+      }
+      return;
+    }
+
+    // 每台已授权手机只暂存当前任务的一张图片，只有最终发送指令可以创建任务。
+    const { hash, index, chunk } = command;
+    if (op === "image") {
+      if (typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash) ||
+          typeof chunk !== "string" || chunk.length > 32000 ||
+          typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= 16) return;
+      if (index === 0) active.image = { version: this.version, hash, chunks: [] };
+      const image = active.image;
+      if (image?.version === this.version && image.hash === hash) image.chunks[index] = chunk;
+      return;
+    }
+    const receipt = this.version;
     this.version = randomUUID();
-    const error = this.chat.phoneCommand(op, typeof command.text === "string" ? command.text.trim() : "");
-    this.sync(peer, true, error);
+    const upload = active.image;
+    active.image = undefined;
+    let image: Buffer | undefined;
+    if (op === "send" && hash !== undefined) {
+      const data = upload?.chunks.join("") ?? "";
+      if (!upload || upload.version !== receipt || hash !== upload.hash || fingerprint(data) !== hash) {
+        return this.sync(peer, true, "图片未传完整，请重新发送", receipt);
+      }
+      image = Buffer.from(data, "base64");
+      if (image.length < 4 || image.readUInt16BE(0) !== 0xffd8 || image.at(-2) !== 255 || image.at(-1) !== 217) {
+        return this.sync(peer, true, "图片格式错误，请重新选图", receipt);
+      }
+    }
+    const error = this.chat.phoneCommand(op, typeof command.text === "string" ? command.text.trim() : "", image);
+    this.sync(peer, true, error, receipt);
   }
 
   private refreshVersion() {
@@ -264,14 +298,18 @@ export class PhoneLink {
     return session;
   }
 
-  private sync(peer: Peer, force = false, error = ""): void {
+  private sync(peer: Peer, force = false, error = "", receipt = ""): void {
     const session = this.refreshVersion();
     if (!session) return;
     const last = session.messages.at(-1);
     const state = {
       account: getCloudSession()?.account, title: session.title,
-      busy: this.chat.phoneBusy, version: this.version, error,
-      messages: session.messages.slice(-6).map(m => ({ role: m.role, text: m.text.slice(-1800), failed: !!m.meta?.isError })),
+      busy: this.chat.phoneBusy, version: this.version, error, receipt, supportsImage: true,
+      messages: session.messages.slice(-6).map(m => ({
+        role: m.role,
+        text: (m.attachments?.some(a => a.type === "image") ? "「图片」\n\n" : "") + m.text.slice(-1800),
+        failed: !!m.meta?.isError
+      })),
       tools: last?.tools?.slice(-3).map(tool => ({ title: tool.displayName, state: tool.status })) || []
     };
     const serialized = JSON.stringify(state);

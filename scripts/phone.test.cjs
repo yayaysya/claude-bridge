@@ -82,9 +82,9 @@ async function until(predicate) {
 const commands = [];
 const chat = {
   phoneBusy:false, phoneSessionId:"demo",
-  phoneCommand(op, text) {
+  phoneCommand(op, text, image) {
     this.phoneBusy = op === "send";
-    commands.push([op,text]);
+    commands.push(image ? [op,text,image] : [op,text]);
     return "";
   },
 };
@@ -166,6 +166,26 @@ test("手机首次授权、重启恢复、防止串工程和重复执行、跨�
   await until(()=>states.at(-1).error);
   send("stop",{version:states.at(-1).version});
   await until(()=>commands.length===2 && !states.at(-1).busy);
+  assert.equal(states.at(-1).supportsImage, true);
+  const bytes = Buffer.concat([Buffer.from([255,216]),randomBytes(383996),Buffer.from([255,217])]);
+  const data = bytes.toString("base64");
+  const hash = fingerprint(data);
+  const chunks = data.match(/.{1,32000}/g);
+  const incomplete = states.at(-1).version;
+  send("image",{version:incomplete,hash,index:0,chunk:chunks[0]});
+  send("send",{version:incomplete,hash,text:"不能只发文字"});
+  await until(()=>states.at(-1).receipt===incomplete);
+  assert.match(states.at(-1).error,/图片未传完整/);
+  assert.equal(commands.length,2);
+  const photo = states.at(-1).version;
+  chunks.forEach((chunk,index)=>{
+    send("image",{version:photo,hash,index,chunk});
+    if(index===0) send("poll");
+  });
+  send("send",{version:photo,hash,text:"截图"});
+  await until(()=>states.at(-1).receipt===photo);
+  assert.equal(states.at(-1).error,"");
+  assert.deepEqual(commands.pop(),["send","截图",bytes]);
   const latest = states.at(-1).version;
   new PhoneDevices("fixture",root).revoke(fingerprint(phone));
   send("send",{version:latest,text:"revoked"});

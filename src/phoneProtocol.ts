@@ -13,7 +13,7 @@ export function seal(key: Buffer, value: object): string {
 }
 
 export function openEnvelope(key: Buffer, body: string): Record<string, unknown> | undefined {
-  if (typeof body !== "string" || body.length > 40_000) return;
+  if (typeof body !== "string" || body.length > 100_000) return;
   try {
     const bytes = Buffer.from(body, "base64");
     const decipher = createDecipheriv("aes-256-gcm", key, bytes.subarray(0, 12));

@@ -246,7 +246,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return this.runningSessionId ?? this.sessions.getActiveSession().id;
   }
 
-  public phoneCommand(action: "send" | "stop", text: string): string {
+  public phoneCommand(action: "send" | "stop", text: string, image?: Buffer): string {
     if (action === "stop") {
       if (!this.activeRun) return "当前没有可停止的任务";
       this.stopTask();
@@ -255,12 +255,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const session = this.sessions.getActiveSession();
     if (this.phoneBusy) return "当前任务还未结束";
     if (this.bridge.getState().status !== "connected") return "请先在电脑端连接服务器";
-    if (session.draftText || session.draftAttachments?.length) return "电脑端有未发送的草稿或附件";
     if (session.workflow?.active || session.workflowLink || this.isColdLongSession(session)) {
       return "请在电脑端处理当前工作流或长对话";
     }
-    if (!text || text.length > 4000 || text.startsWith("/")) return "仅支持 1 到 4000 字的普通消息";
-    void this.handleWebviewMessage({ type: "send", text }).catch(() => {
+    if ((!text && !image) || text.length > 4000 || text.startsWith("/")) return "仅支持 1 到 4000 字的普通消息";
+    const attachments: ContextAttachment[] = [];
+    if (image) {
+      try {
+        attachments.push(this.cacheImage("手机图片.jpg", "image/jpeg", image));
+      } catch {
+        return "电脑无法保存图片，请检查磁盘空间和目录权限";
+      }
+    }
+    void this.runTask(() => this.handleSendPrompt(text, attachments)).catch(() => {
       void vscode.window.showErrorMessage("手机任务发送失败，请查看当前会话");
     });
     return "";
@@ -465,9 +472,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
       return;
     }
+    return this.runTask(() => this.dispatchMessage(msg, type));
+  }
+
+  /** 手机和电脑共用任务状态，避免两端同时发起请求。 */
+  private async runTask(start: () => Promise<void>): Promise<void> {
     this.taskState = "preparing";
     try {
-      await this.dispatchMessage(msg, type);
+      await start();
     } finally {
       this.taskState = "idle";
       this.activeRun = undefined;
@@ -911,7 +923,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async handleSendPrompt(userText: string): Promise<void> {
+  private async handleSendPrompt(userText: string, phoneAttachments?: ContextAttachment[]): Promise<void> {
     if (this.claude.isRunning() || this.isHandingOff) {
       if (this.claude.isRunning() && this.runningSessionId) {
         const cur = this.sessions.getActiveSession();
@@ -952,10 +964,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       userText = restRequirement;
     }
 
-    const attachments = [...(session.draftAttachments ?? [])];
+    const attachments = phoneAttachments ?? [...(session.draftAttachments ?? [])];
 
     // 强保护：若当前是一个缓存已过期（>=58 分钟）的长会话，禁止直接冷启动续发，避免一发白烧 20%~30% 额度
-    if (this.isColdLongSession(session)) {
+    if (!phoneAttachments && this.isColdLongSession(session)) {
       const choice = await vscode.window.showWarningMessage(
         "这条老对话停了超过 1 小时，直接续聊会多扣很多 5 小时额度。是否先自动压缩记忆、新开对话再发送？",
         { modal: true },
@@ -998,10 +1010,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     }
 
-    const finalAttachments = [...(session.draftAttachments ?? attachments)];
-    // 发送即清空已持久化的草稿与附件
-    session.draftText = "";
-    session.draftAttachments = [];
+    // 手机即使只发文字也传入独立的空附件列表，保留电脑草稿。
+    const finalAttachments = phoneAttachments ?? [...(session.draftAttachments ?? attachments)];
+    if (!phoneAttachments) {
+      session.draftText = "";
+      session.draftAttachments = [];
+    }
 
     const userMsg: ChatMessage = {
       id: `msg_${Date.now()}_u`,
@@ -1947,6 +1961,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
+    await this.addContextAttachment(this.cacheImage(rawName, allowedMime, buf));
+  }
+
+  private cacheImage(rawName: string, allowedMime: string, buf: Buffer): ContextAttachment {
     fs.mkdirSync(ChatViewProvider.IMAGE_CACHE_DIR, { recursive: true });
     const ext =
       allowedMime === "image/jpeg"
@@ -1967,13 +1985,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const safeLabel =
       rawName.replace(/[/\\]/g, "").trim() ||
       `截图_${new Date(stamp).toTimeString().slice(0, 8).replace(/:/g, "")}${ext}`;
-    await this.addContextAttachment({
+    return {
       id: `img_${stamp}_${rand}`,
       type: "image",
       filePath: cachePath,
       label: safeLabel,
       mimeType: allowedMime,
-    });
+    };
   }
 
   /** 按本地文件路径识别为图片或普通代码文件并挂为附件 */
