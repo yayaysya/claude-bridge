@@ -267,6 +267,29 @@ async function callCloudRpc<T extends Record<string, unknown>>(
   return parsed as T;
 }
 
+// 复用登录时拿到的加密包校验标签。手机发现频道不使用登录凭据本身。
+let mobileGrant: { authHash: string; tag: string; expires: number } | undefined;
+
+function rememberMobileGrant(authHash: string, bundle: EncryptedProfileBundle): void {
+  mobileGrant = { authHash, tag: bundle.cipher.tag, expires: Date.now() + 300_000 };
+}
+
+/** 手机端与电脑端通过同一账号接口验证。超过五分钟必须重新验证，失败时不使用离线缓存。 */
+export async function mobileAccountKey(session: CloudSessionRecord): Promise<string | undefined> {
+  const account = session.account.toLowerCase();
+  const authHash = computeAccountAuthHash(account, session.secret);
+  let tag = mobileGrant?.authHash === authHash && mobileGrant.expires > Date.now() ? mobileGrant.tag : "";
+  mobileGrant = undefined;
+  if (!tag) {
+    const result = await callCloudRpc<{ ok: boolean; bundle?: EncryptedProfileBundle }>(
+      "ddn_fetch_profile", { p_account: account, p_auth_hash: authHash }
+    );
+    if (!result.ok || !result.bundle?.cipher?.tag) return;
+    tag = result.bundle.cipher.tag;
+  }
+  return crypto.createHash("sha256").update("ddn-mobile-v2:" + authHash + ":" + tag).digest("hex");
+}
+
 /**
  * 普通用户凭「账号 + 密钥」拉取云端加密配置并在本地解密。
  */
@@ -315,6 +338,7 @@ export async function fetchCloudProfile(
 
   try {
     const payload = decryptProfileBundle(res.bundle, cleanSecret);
+    rememberMobileGrant(authHash, res.bundle);
     return {
       ok: true,
       account: res.account || cleanAccount,
@@ -498,6 +522,7 @@ function removeManagedSshKeyFile(filePath?: string): void {
 
 /** 退出云端账号并销毁本机临时落盘的专属 SSH 私钥文件 */
 export function clearCloudSessionAndKey(extraKeyPath?: string): void {
+  mobileGrant = undefined;
   const prev = getCloudSession();
   try {
     if (fs.existsSync(CLOUD_SESSION_FILE)) {

@@ -50,7 +50,7 @@ export function activate(context: vscode.ExtensionContext): void {
     skillManager
   );
 
-  // 只在用户主动配对后开启手机通信，授权随本窗口关闭而失效。
+  // 云端验证通过后，受信任的工程可被同账号手机发现。
   const phone = new PhoneLink(chatProvider, sessionStore);
   context.subscriptions.push(phone, vscode.commands.registerCommand(
     "claudeBridge.phone", () => phone.manage()
@@ -513,6 +513,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // 启动时先向云端核对账号启用状态与最新绑定服务器，再自动连接
   void (async () => {
     const syncRes = await refreshCloudSessionOnStartup(profileStore);
+    phone.start();
     if (syncRes.status === "synced") {
       lastCloudSyncAt = Date.now();
     }

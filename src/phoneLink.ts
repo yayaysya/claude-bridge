@@ -1,89 +1,123 @@
-/** 按需开启的单窗口手机遥控。配对只在当前登录和工程有效，不保存二维码。 */
 import * as vscode from "vscode";
-import { randomBytes, randomUUID } from "node:crypto";
-import * as QRCode from "qrcode";
+import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
 import WebSocket = require("ws");
 import { getActiveWorkspacePath, getBridgeConfig } from "./config";
-import { DEFAULT_CLOUD_ENDPOINT, DEFAULT_CLOUD_PUBLISHABLE_KEY, getCloudSession } from "./cloudProfileClient";
+import { DEFAULT_CLOUD_ENDPOINT, DEFAULT_CLOUD_PUBLISHABLE_KEY, getCloudSession, mobileAccountKey } from "./cloudProfileClient";
 import { fingerprint, openEnvelope, seal } from "./phoneProtocol";
+import { PhoneDevices } from "./phoneDevices";
 import type { ChatViewProvider } from "./chatViewProvider";
 import type { SessionStore } from "./sessionStore";
 
-function identity(): string {
-  const cfg = getBridgeConfig();
-  const login = getCloudSession();
-  return JSON.stringify([getActiveWorkspacePath(), login?.account, login?.loggedInAt, cfg.engine,
-    cfg.sshHost, cfg.sshPort, cfg.sshUser, cfg.remotePort, cfg.sshKeyPath]);
+interface Peer {
+  phone: string;
+  nonce: string;
+  key: Buffer;
+  lastPoll: number;
+  lastState?: string;
 }
 
+function identity(): string {
+  const login = getCloudSession();
+  const workspace = getActiveWorkspacePath();
+  const custom = vscode.workspace.getConfiguration("claudeBridge").get<string>("cloudEndpoint", "");
+  if (!workspace || !vscode.workspace.isTrusted || !login ||
+      (custom && custom.replace(/\/+$/, "") !== DEFAULT_CLOUD_ENDPOINT)) return "";
+  const cfg = getBridgeConfig();
+  return JSON.stringify([workspace,login.account,login.loggedInAt,cfg.engine,cfg.sshHost,
+    cfg.sshPort,cfg.sshUser,cfg.remotePort,cfg.sshKeyPath]);
+}
+
+/** 每个受信任窗口只公布当前工程。账号用于发现电脑，持久授权绑定手机公钥。 */
 export class PhoneLink {
   private socket?: WebSocket;
-  private panel?: vscode.WebviewPanel;
   private indicator?: vscode.StatusBarItem;
   private timer?: NodeJS.Timeout;
+  private devices?: PhoneDevices;
+  private peers = new Map<string, Peer>();
   private key = Buffer.alloc(0);
   private topic = "";
   private target = "";
-  private authorized = "";
+  private projectId = "";
+  private boot = "";
   private confirming = false;
-  private expires = 0;
+  private requested = new Set<string>();
   private joined = false;
   private lastReply = 0;
-  private lastPoll = 0;
-  private lastState = "";
+  private nextConnect = 0;
+  private nextValidation = 0;
+  private validating = false;
   private version = "";
   private sequence = 0;
-  private generation = 0;
   private revision = "";
   private ref = 0;
 
-  constructor(private chat: ChatViewProvider, private sessions: SessionStore) {}
+  constructor(private chat: ChatViewProvider, private sessions: SessionStore, private root?: string) {}
 
-  async manage(): Promise<void> {
-    if (this.timer) {
-      const choice = await vscode.window.showWarningMessage(
-        "要关闭当前工程的手机连接吗？已发出的任务会继续执行。", { modal: true }, "解除授权"
-      );
-      if (choice === "解除授权") this.dispose();
-      return;
-    }
-    if (!vscode.workspace.isTrusted || !getActiveWorkspacePath() || !getCloudSession()) {
-      void vscode.window.showWarningMessage("请先登录渡渡鸟，并打开受信任的工程。");
-      return;
-    }
-    const custom = vscode.workspace.getConfiguration("claudeBridge").get<string>("cloudEndpoint", "");
-    if (custom && custom.replace(/\/+$/, "") !== DEFAULT_CLOUD_ENDPOINT) {
-      void vscode.window.showWarningMessage("当前预览版仅支持默认云端的手机配对。");
-      return;
-    }
-    this.generation++;
-    this.target = identity();
-    this.key = randomBytes(32);
-    this.topic = "realtime:ddn-" + fingerprint(this.key.toString("hex"));
-    this.expires = Date.now() + 120_000;
-    this.timer = setInterval(() => this.tick(), 800);
-    const qr = JSON.stringify({ v: 1, secret: this.key.toString("hex"),
-      ref: new URL(DEFAULT_CLOUD_ENDPOINT).hostname.split(".")[0], api: DEFAULT_CLOUD_PUBLISHABLE_KEY });
-    const panel = this.panel = vscode.window.createWebviewPanel(
-      "ddn.phone", "渡渡鸟 · 手机配对", vscode.ViewColumn.Beside, { enableScripts: false }
-    );
-    panel.onDidDispose(() => { if (this.panel === panel && !this.authorized) this.dispose(); });
-    panel.webview.html = "<p>正在连接配对服务…</p>";
-    const data = await QRCode.toDataURL(qr, { width: 420 });
-    if (this.panel !== panel) return;
-    this.qrHtml = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
-      <main style="text-align:center;padding:22px"><h2>用渡渡鸟扫码</h2>
-      <p>手机 → 设备 → 扫码配对</p><img style="max-width:100%" src="${data}">
-      <p>二维码两分钟内有效，请勿转发。关闭此页可取消。</p></main>`;
-    this.connect();
+  start(): void {
+    this.timer = setInterval(() => this.tick(), 1000);
+    this.tick();
   }
 
-  private qrHtml = "";
+  async manage(): Promise<void> {
+    const devices = this.devices;
+    if (!devices || this.target !== identity()) {
+      void vscode.window.showInformationMessage("请在受信任的工程中登录渡渡鸟默认云端，等待账号验证完成。");
+      return;
+    }
+    const choices = devices.list().map(({ id, name }) => ({ id, label: name, description: id.slice(0, 10) }));
+    if (!choices.length) {
+      void vscode.window.showInformationMessage("暂无已授权手机。在手机登录同一账号，打开「设备」选择本工程。");
+      return;
+    }
+    const item = await vscode.window.showQuickPick(choices, { placeHolder: "选择要解除授权的手机" });
+    if (!item) return;
+    const yes = await vscode.window.showWarningMessage(
+      "解除 " + item.label + " 在这台电脑所有工程中的授权？运行中的任务会继续。", { modal: true }, "解除授权");
+    if (yes) {
+      devices.revoke(item.id);
+      this.tick();
+    }
+  }
+
+  /** 登录状态变化立即清空旧连接。云端验证失败时停止同步。 */
+  private async validate(target: string): Promise<void> {
+    const session = getCloudSession();
+    if (!session) return;
+    this.validating = true;
+    try {
+      const key = await mobileAccountKey(session);
+      if (!this.timer || identity() !== target || target !== this.target) return;
+      if (!key) {
+        this.disconnect();
+        // 账号已停用或凭据失效，等待重新登录。
+        this.nextValidation = Infinity;
+        return;
+      }
+      if (this.key.toString("hex") !== key) {
+        this.disconnect();
+        this.devices = new PhoneDevices(session.account.toLowerCase(), this.root);
+        this.projectId = fingerprint(this.devices.desktop + ":" + getActiveWorkspacePath());
+        this.key = Buffer.from(key, "hex");
+        this.topic = "realtime:ddn-" + fingerprint("ddn-channel:" + key);
+        this.boot = randomUUID();
+        this.nextConnect = 0;
+      }
+      this.nextValidation = Date.now() + 300_000;
+    } catch {
+      if (target === this.target) {
+        this.disconnect();
+        this.nextValidation = Date.now() + 60_000;
+      }
+    } finally {
+      this.validating = false;
+    }
+  }
 
   private connect(): void {
     const url = DEFAULT_CLOUD_ENDPOINT.replace("https:", "wss:") +
       "/realtime/v1/websocket?vsn=1.0.0&apikey=" + encodeURIComponent(DEFAULT_CLOUD_PUBLISHABLE_KEY);
-    const ws = this.socket = new WebSocket(url, { handshakeTimeout: 10000, maxPayload: 64000 });
+    const ws = this.socket = new WebSocket(url, { handshakeTimeout: 10000, maxPayload: 180000 });
     this.joined = false;
     this.lastReply = Date.now();
     ws.on("open", () => {
@@ -98,7 +132,6 @@ export class PhoneLink {
         this.lastReply = Date.now();
         if (packet.topic === this.topic) {
           this.joined = true;
-          if (this.panel) this.panel.webview.html = this.qrHtml;
         }
       }
       if (packet?.event === "phx_error" || packet?.event === "phx_close") ws.close();
@@ -107,14 +140,12 @@ export class PhoneLink {
         if (msg) void this.receive(msg);
       }
     });
-    ws.on("error", () => {
-      if (ws === this.socket && this.panel) this.panel.webview.html = "<p>配对服务连接失败，正在重连。请检查网络。</p>";
-    });
+    ws.on("error", () => ws.close());
     ws.on("close", () => {
       if (this.socket !== ws) return;
+      this.socket = undefined;
       this.joined = false;
-      const epoch = this.generation;
-      setTimeout(() => { if (epoch === this.generation && this.timer) this.connect(); }, 4000);
+      this.nextConnect = Date.now() + 4000;
     });
   }
 
@@ -126,91 +157,146 @@ export class PhoneLink {
 
   private tick(): void {
     const now = Date.now();
-    if ((!this.authorized && now > this.expires) || !vscode.workspace.isTrusted || identity() !== this.target) {
-      this.dispose();
-      void vscode.window.showInformationMessage("手机配对已到期，或当前账号、工程、服务器已变更。请重新配对。");
-      return;
+    const target = identity();
+    if (this.target !== target) {
+      this.disconnect();
+      this.target = target;
+      this.nextValidation = 0;
     }
+    if (!target) return;
+    if (now >= this.nextValidation && !this.validating) void this.validate(target);
+    if (!this.devices || this.validating) return;
+    if (!this.socket && now >= this.nextConnect) this.connect();
     if (now - this.lastReply > 35_000) this.socket?.terminate();
     else if (this.joined && now - this.lastReply > 18000) this.push("heartbeat", {});
-    if (this.authorized && this.joined && now - this.lastPoll < 25000) this.sync();
+    if (this.devices.hasPhones()) {
+      if (!this.indicator) {
+        this.indicator = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 50);
+        this.indicator.text = "$(device-mobile) 手机已授权";
+        this.indicator.tooltip = "渡渡鸟 · 点击管理这台电脑上的手机授权";
+        this.indicator.command = "claudeBridge.phone";
+        this.indicator.show();
+      }
+    } else {
+      this.indicator?.dispose();
+      this.indicator = undefined;
+    }
+    for (const peer of this.peers.values()) {
+      if (!this.devices.allowed(peer.phone)) {
+        this.reply(peer, "revoked");
+        this.peers.delete(peer.phone);
+      } else if (now - peer.lastPoll > 20000) this.peers.delete(peer.phone);
+      else if (this.joined) this.sync(peer);
+    }
+  }
+
+  private reply(peer: Peer, type: string, data: object = {}): void {
+    if (!this.devices || (type === "state" && !this.devices.allowed(peer.phone))) return;
+    const inner = seal(peer.key, {
+      ...data, type, nonce: peer.nonce, projectId: this.projectId, project: vscode.workspace.name,
+      computer: hostname(), allowed: this.devices.allowed(peer.phone), boot: this.boot,
+      client: fingerprint(peer.phone), seq: ++this.sequence, at: Date.now()
+    });
+    const box = seal(this.key, { desktop: this.devices.desktop, phone: peer.phone, inner });
+    this.push("broadcast", { type: "broadcast", event: "desktop", payload: { box } });
   }
 
   private async receive(msg: Record<string, unknown>): Promise<void> {
-    const client = String(msg.client || "");
-    if (!/^[a-f0-9]{32}$/.test(client) || typeof msg.at !== "number" || Math.abs(Date.now() - msg.at) > 45000) return;
-    if (this.target !== identity() || !vscode.workspace.isTrusted) return;
-    if (!this.authorized) {
-      if (this.confirming || msg.op !== "poll" || Date.now() > this.expires) return;
+    const devices = this.devices;
+    if (!devices || this.validating || Date.now() >= this.nextValidation || this.target !== identity()) return;
+    const { phone, nonce, projectId, inner } = msg;
+    if (typeof phone !== "string" || phone.length !== 124 || typeof nonce !== "string" || nonce.length !== 36 ||
+        typeof msg.at !== "number" || Math.abs(Date.now() - msg.at) > 45_000) return;
+    if (!msg.discover && projectId !== this.projectId) return;
+    let key: Buffer;
+    try { key = devices.sessionKey(phone, this.key.toString("hex")); } catch { return; }
+    const peer: Peer = { phone, nonce, key, lastPoll: Date.now() };
+    if (msg.discover) this.reply(peer, "device");
+    if (projectId !== this.projectId || typeof inner !== "string") return;
+    const command = openEnvelope(key, inner);
+    if (!command || command.nonce !== nonce || command.projectId !== this.projectId ||
+        command.boot !== this.boot || command.at !== msg.at) return;
+    const { op, request } = command;
+
+    if (op === "request" && !devices.allowed(phone)) {
+      if (this.confirming || typeof request !== "string" || this.requested.has(request)) return;
+      this.requested.add(request);
       this.confirming = true;
-      const epoch = this.generation;
-      const pin = fingerprint(client).slice(0, 6).toUpperCase();
+      const pin = fingerprint(phone + ":" + devices.desktop).slice(0, 6).toUpperCase();
+      const name = String(command.name || "Android").replace(/[^\p{L}\p{N} ._-]/gu, "").slice(0, 48);
       const yes = await vscode.window.showWarningMessage(
-        `确认手机上显示的校验码为 ${pin}？授权后手机可查看本窗口当前对话、发消息、停止任务。手机指令将沿用电脑的工具权限，可能修改文件或运行命令。`,
+        "确认 " + name + " 手机显示的校验码为 " + pin + "？授权后，这部手机可查看并操作本机同一账号下所有受信任的 VS Code 工程，可能修改文件或运行命令。",
         { modal: true }, "授权此手机"
       );
-      if (epoch !== this.generation) return;
+      if (devices !== this.devices || this.target !== identity()) return;
       this.confirming = false;
-      if (!yes || Date.now() > this.expires || this.target !== identity() || !vscode.workspace.isTrusted) return this.dispose();
-      this.authorized = client;
-      this.qrHtml = "";
-      this.panel?.dispose();
-      this.panel = undefined;
-      this.indicator = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 50);
-      this.indicator.text = "$(device-mobile) 手机已授权";
-      this.indicator.tooltip = "渡渡鸟 · 手机可以查看当前会话并控制任务，点击解除授权";
-      this.indicator.command = "claudeBridge.phone";
-      this.indicator.show();
+      if (!yes || this.validating || Date.now() >= this.nextValidation || Date.now() - peer.lastPoll > 90_000) return this.reply(peer, "denied");
+      try { devices.approve(phone, name); }
+      catch { return this.reply(peer, "denied"); }
     }
-    if (client !== this.authorized) return;
-    this.lastPoll = Date.now();
-    if (msg.op === "unbind") return this.dispose();
-    if (msg.op === "poll") return this.sync(true);
-    if (msg.op !== "send" && msg.op !== "stop") return;
-    this.sync();
-    // 每次状态变化或命令受理后换票，旧任务的请求无法再次执行。
-    if (msg.version !== this.version) return this.sync(true, "任务已变化，请核对电脑状态");
+    if (!devices.allowed(phone)) return;
+    if (op === "unbind") {
+      devices.revoke(fingerprint(phone));
+      this.peers.delete(phone);
+      return this.reply(peer, "revoked");
+    }
+    if (op === "poll" || op === "request") {
+      this.peers.set(phone, peer);
+      return this.sync(peer, true);
+    }
+    if (op !== "send" && op !== "stop") return;
+    if (this.peers.get(phone)?.nonce !== nonce) return;
+    if (!this.refreshVersion()) return;
+    if (command.version !== this.version) return this.sync(peer, true, "任务已变化，请核对电脑状态");
     this.version = randomUUID();
-    const error = this.chat.phoneCommand(msg.op, typeof msg.text === "string" ? msg.text.trim() : "");
-    this.sync(true, error);
+    const error = this.chat.phoneCommand(op, typeof command.text === "string" ? command.text.trim() : "");
+    this.sync(peer, true, error);
   }
 
-  private sync(force = false, error = ""): void {
+  private refreshVersion() {
     const session = this.sessions.getSessionById(this.chat.phoneSessionId);
     if (!session) return;
-    const last = session.messages.at(-1);
-    const revision = JSON.stringify([session.id, last?.id, this.chat.phoneBusy]);
+    const revision = JSON.stringify([session.id, session.messages.at(-1)?.id, this.chat.phoneBusy]);
     if (this.revision !== revision) {
       this.version = randomUUID();
       this.revision = revision;
     }
+    return session;
+  }
+
+  private sync(peer: Peer, force = false, error = ""): void {
+    const session = this.refreshVersion();
+    if (!session) return;
+    const last = session.messages.at(-1);
     const state = {
-      account: getCloudSession()?.account, project: vscode.workspace.name, title: session.title,
+      account: getCloudSession()?.account, title: session.title,
       busy: this.chat.phoneBusy, version: this.version, error,
       messages: session.messages.slice(-6).map(m => ({ role: m.role, text: m.text.slice(-1800), failed: !!m.meta?.isError })),
       tools: last?.tools?.slice(-3).map(tool => ({ title: tool.displayName, state: tool.status })) || []
     };
     const serialized = JSON.stringify(state);
-    if (!force && serialized === this.lastState) return;
-    this.lastState = serialized;
-    const box = seal(this.key, { ...state, client: this.authorized, seq: ++this.sequence, at: Date.now() });
-    this.push("broadcast", { type: "broadcast", event: "desktop", payload: { box } });
+    if (!force && serialized === peer.lastState) return;
+    peer.lastState = serialized;
+    this.reply(peer, "state", state);
+  }
+
+  private disconnect(): void {
+    this.socket?.close();
+    this.socket = undefined;
+    this.joined = false;
+    this.devices = undefined;
+    this.key = Buffer.alloc(0);
+    this.peers.clear();
+    this.requested.clear();
+    this.confirming = false;
+    this.version = this.revision = "";
+    this.indicator?.dispose();
+    this.indicator = undefined;
   }
 
   dispose(): void {
-    this.generation++;
     clearInterval(this.timer);
     this.timer = undefined;
-    const panel = this.panel;
-    this.panel = undefined;
-    panel?.dispose();
-    this.indicator?.dispose();
-    this.indicator = undefined;
-    this.socket?.close();
-    this.socket = undefined;
-    this.key = Buffer.alloc(0);
-    this.qrHtml = this.authorized = this.lastState = this.revision = "";
-    this.lastPoll = 0;
-    this.confirming = false;
+    this.disconnect();
   }
 }

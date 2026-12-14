@@ -1,35 +1,35 @@
-// 模拟 VS Code 窗口，验证扫码确认、指令去重和撤销。默认完全离线。
-// DDN_TEST_RELAY=1 时在随机频道发送测试数据，仍不读取本地账号或执行模型。
+// 只使用临时设备和模拟账号。DDN_TEST_RELAY=1 时经真实中转服务交换模拟数据。
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { buildSync } = require("esbuild");
 const { setTimeout: delay } = require("node:timers/promises");
-const { randomBytes } = require("node:crypto");
+const { randomBytes, randomUUID } = require("node:crypto");
 const { EventEmitter } = require("node:events");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 
 const live = process.env.DDN_TEST_RELAY === "1";
 const source = buildSync({
   stdin: {
-    contents: 'export * from "./src/phoneLink"; export * from "./src/phoneProtocol";',
+    contents: 'export * from "./src/phoneLink"; export * from "./src/phoneProtocol"; export * from "./src/phoneDevices";',
     resolveDir: process.cwd(),
   },
   bundle: true, platform: "node", write: false,
-  external: ["vscode", "ws", "qrcode", "./config"],
+  external: ["vscode", "ws", "./cloudProfileClient", "./config"],
 }).outputFiles[0].text;
-let qr, approve, disposed, indicatorVisible = false;
+const accountKey = randomBytes(32).toString("hex");
+const root = fs.mkdtempSync(path.join(os.tmpdir(),"ddn-test-"));
+let approve, promptCount = 0, indicatorVisible = false;
 const vscode = {
   StatusBarAlignment: { Right: 2 },
-  ViewColumn: { Beside: 2 },
   workspace: { name: "Fixture", isTrusted: true, getConfiguration: () => ({ get: () => "" }) },
   window: {
     createStatusBarItem: () => ({
       show: () => { indicatorVisible = true; },
       dispose: () => { indicatorVisible = false; },
     }),
-    createWebviewPanel: () => ({
-      webview: {}, onDidDispose: fn => { disposed = fn; }, dispose: () => disposed(),
-    }),
-    showWarningMessage: () => new Promise(resolve => { approve = resolve; }),
+    showWarningMessage: () => new Promise(resolve => { promptCount++; approve = resolve; }),
     showInformationMessage: () => {},
   },
 };
@@ -55,74 +55,133 @@ class LocalSocket extends EventEmitter {
   close() { LocalSocket.clients.delete(this); this.emit("close"); }
 }
 const Socket = live ? require("ws") : LocalSocket;
+// 仅从源码读取公开中转地址和公开 API 参数，不接触本地登录文件。
+const cloudSource = fs.readFileSync("src/cloudProfileClient.ts","utf8");
+const cloud = {
+  DEFAULT_CLOUD_ENDPOINT: cloudSource.match(/DEFAULT_CLOUD_ENDPOINT = "([^"]+)"/)[1],
+  DEFAULT_CLOUD_PUBLISHABLE_KEY: cloudSource.match(/"([s]b_publishable_[^"]+)"/)[1],
+  getCloudSession: () => ({account:"fixture",loggedInAt:1}),
+  mobileAccountKey: async () => accountKey,
+};
 const mock = {
-  vscode, ws:Socket, qrcode: { toDataURL: raw => { qr = JSON.parse(raw); return "demo"; } },
+  vscode, ws:Socket, "./cloudProfileClient": cloud,
   "./config": { getActiveWorkspacePath: () => "/fixture", getBridgeConfig: () => ({}) },
 };
 const output = { exports: {} };
-// 仅替换账号读取函数，真实用户配置文件不参与测试。
-const compiled = source.replace(/function getCloudSession\(\) \{/, 'function getCloudSession() { return {account:"fixture",loggedInAt:1};');
-assert.notEqual(source, compiled);
-new Function("module","require",compiled)(output, key => mock[key] || require(key));
-const { PhoneLink, seal, openEnvelope, fingerprint } = output.exports;
+new Function("module","require",source)(output, key => mock[key] || require(key));
+const { PhoneLink, PhoneDevices, seal, openEnvelope, fingerprint } = output.exports;
 
 async function until(predicate) {
-  for(let n=0;n<240;n++) {
+  for(let n=0;n<300;n++) {
     if(predicate()) return;
     await delay(50);
   }
-  assert.fail("等待配对事件超时");
+  assert.fail("等待手机事件超时");
 }
 
-test("手机配对后只受理当前任务的有效指令", async t => {
-  const commands = [];
-  const chat = {
-    phoneBusy:false, phoneSessionId:"demo",
-    phoneCommand(op, text) {
-      this.phoneBusy = op === "send";
-      commands.push([op,text]);
-      return "";
-    },
-  };
-  const link = new PhoneLink(chat, {getSessionById: () => ({id:"demo",title:"demo",messages:[]})});
-  t.after(()=>link.dispose());
-  await link.manage();
+const commands = [];
+const chat = {
+  phoneBusy:false, phoneSessionId:"demo",
+  phoneCommand(op, text) {
+    this.phoneBusy = op === "send";
+    commands.push([op,text]);
+    return "";
+  },
+};
+async function launch() {
+  const link = new PhoneLink(chat, {getSessionById: () => ({id:"demo",title:"demo",messages:[]})},root);
+  link.start();
   await until(()=>link.joined);
-  const topic = "realtime:ddn-" + fingerprint(qr.secret);
-  const key = Buffer.from(qr.secret,"hex");
-  const client = randomBytes(16).toString("hex");
-  const phone = new Socket("wss://"+qr.ref+".supabase.co/realtime/v1/websocket?vsn=1.0.0&apikey="+qr.api);
-  t.after(()=>phone.close());
+  return link;
+}
+
+test("手机首次授权、重启恢复、防止串工程和重复执行、跨窗口撤销", async t => {
+  let link = await launch();
+  t.after(()=>{link.dispose();fs.rmSync(root,{recursive:true});});
+  const device = new PhoneDevices("test-android", root);
+  const phone = device.desktop;
+  const nonce = randomUUID();
+  const desktop = link.devices.desktop;
+  const wrongKey = randomBytes(32);
+  // 模拟手机必须和真实协议一样，使用手机在前、电脑在后的派生顺序。
+  const shared = require("node:crypto").diffieHellman({privateKey:device.key,
+    publicKey:require("node:crypto").createPublicKey(link.devices.key)}).toString("hex");
+  const channel = Buffer.from(fingerprint(["ddn-link",accountKey,shared,phone,desktop].join(":")),"hex");
+  const outer = Buffer.from(accountKey,"hex");
+  const socket = new Socket(cloud.DEFAULT_CLOUD_ENDPOINT.replace("https:","wss:")+
+    "/realtime/v1/websocket?vsn=1.0.0&apikey="+cloud.DEFAULT_CLOUD_PUBLISHABLE_KEY);
+  t.after(()=>socket.close());
   const states = [];
   let joined = false;
   let ref = 0;
-  const push = (event,payload) => phone.send(JSON.stringify({topic,event,payload,ref:String(++ref)}));
-  phone.on("open",()=>push("phx_join",{config:{broadcast:{self:false,ack:false},presence:{key:""},postgres_changes:[]}}));
-  phone.on("message",raw=>{
+  const topic = link.topic;
+  const push = (event,payload) => socket.send(JSON.stringify({topic,event,payload,ref:String(++ref)}));
+  socket.on("open",()=>push("phx_join",{config:{broadcast:{self:false,ack:false},presence:{key:""},postgres_changes:[]}}));
+  socket.on("message",raw=>{
     const pkt = JSON.parse(raw);
     if(pkt.event==="phx_reply") joined=pkt.payload.status==="ok";
-    if(pkt.payload?.event==="desktop") states.push(openEnvelope(key,pkt.payload.payload.box));
+    if(pkt.payload?.event==="desktop") {
+      const envelope = openEnvelope(outer,pkt.payload.payload.box);
+      states.push(openEnvelope(channel,envelope.inner));
+    }
   });
-  const send = body => push("broadcast",{type:"broadcast",event:"phone",payload:{box:seal(key,{client,at:Date.now(),...body})}});
+  const send = (op, body={}, cipher=channel) => {
+    const at = body.at ?? Date.now();
+    const projectId = link.projectId;
+    const inner = seal(cipher,{nonce,at,projectId,boot:link.boot,op,...body});
+    const box = seal(outer,{phone,nonce,projectId,at,inner,discover:op==="discover"});
+    push("broadcast",{type:"broadcast",event:"phone",payload:{box}});
+  };
   await until(()=>joined);
-  send({op:"poll"});
-  await until(()=>approve);
-  assert.equal(states.length,0);
-  approve("授权此手机");
+  send("discover");
   await until(()=>states.length);
-  assert.equal(indicatorVisible, true);
-  const version = states[0].version;
-  send({op:"send",version,text:"fixture"});
-  send({op:"send",version,text:"duplicate"});
-  await until(()=>states.length>=3);
-  const next = states.at(-1).version;
-  assert.notEqual(version,next);
-  send({op:"stop",version:next,client:"0".repeat(32)});
-  send({op:"stop",version:next,at:1});
-  send({op:"stop",version:next});
-  await until(()=>commands.length===2);
+  assert.equal(states[0].allowed,false);
+  assert.equal(states[0].messages,undefined);
+  send("poll");
+  send("request",{request:randomUUID()});
+  await until(()=>approve);
+  assert.equal(states.length,1);
+  approve("授权此手机");
+  await until(()=>states.at(-1).type==="state");
+  const first = states.at(-1).version;
+  const otherWorkspace = new PhoneDevices("fixture",root);
+  assert.equal(otherWorkspace.allowed(phone), true);
+  assert.equal(new PhoneDevices("other-account",root).allowed(phone), false);
+  const boot = link.boot;
+  link.dispose();
+  link = await launch();
+  assert.equal(link.devices.desktop,desktop);
+  assert.equal(indicatorVisible,true);
+  send("poll");
+  await until(()=>states.at(-1).boot===link.boot);
+  assert.equal(promptCount,1);
+  const version = states.at(-1).version;
+  assert.notEqual(first,version);
+  send("send",{version,text:"stale",boot});
+  send("send",{version,text:"other",projectId:"other"});
+  send("send",{version,text:"bad key"},wrongKey);
+  send("send",{version,text:"expired",at:1});
+  send("send",{version,text:"fixture"});
+  send("send",{version,text:"duplicate"});
+  await until(()=>states.at(-1).error);
+  send("stop",{version:states.at(-1).version});
+  await until(()=>commands.length===2 && !states.at(-1).busy);
+  const latest = states.at(-1).version;
+  new PhoneDevices("fixture",root).revoke(fingerprint(phone));
+  send("send",{version:latest,text:"revoked"});
+  await until(()=>states.at(-1).type==="revoked");
+  assert.equal(indicatorVisible,false);
   assert.deepEqual(commands,[["send","fixture"],["stop",""]]);
-  send({op:"unbind"});
-  await until(()=>!link.timer);
-  assert.equal(indicatorVisible, false);
+  vscode.workspace.isTrusted=false;
+  link.tick();
+  assert.equal(link.socket,undefined);
+  vscode.workspace.isTrusted=true;
+  let checks=0;
+  cloud.mobileAccountKey=async()=>{checks++;return undefined;};
+  link.tick();
+  await until(()=>!link.validating);
+  link.tick();
+  assert.equal(checks,1);
+  assert.equal(link.devices,undefined);
+  assert.equal(link.socket,undefined);
 });
