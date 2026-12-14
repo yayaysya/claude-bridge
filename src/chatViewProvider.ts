@@ -1,3 +1,4 @@
+import { backgroundPaused, resumeBackground } from "./claudeTask";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -76,6 +77,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private view: vscode.WebviewView | undefined;
   private pendingCodeReviews: CodeReviewInput[] = [];
+  private taskState: "idle" | "preparing" | "running" | "stopping" = "idle";
   private activeRun: ClaudeRunHandle | undefined;
   private runningSessionId: string | undefined;
   private streamingMessageId: string | undefined;
@@ -167,32 +169,33 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /** 后台静默刷新当前活跃 VPS 的 Claude 实时额度（0 Token，不弹终端） */
-  public async refreshQuota(): Promise<void> {
-    if (this.isRefreshingQuota) {
+  public async refreshQuota(manual = false): Promise<void> {
+    const cfg = getBridgeConfig();
+    if (this.isRefreshingQuota || (!manual && backgroundPaused(cfg))) {
       return;
     }
     this.isRefreshingQuota = true;
     this.syncState();
-    const cfg = getBridgeConfig();
     const profileId = this.profiles.getActiveProfile().id;
     try {
       const partial = await this.claude.fetchQuota(cfg);
-        if (partial) {
-          const prev = this.sessions.getQuota(profileId);
-          const now = Date.now();
-          const merged: QuotaSnapshot = {
-            ...prev,
-            ...partial,
-            // 切回 Claude 引擎时清除历史上 Antigravity 残留的多模型池，防止弹窗继续显示 Gemini 额度
-            secondaryPools:
-              normalizeEngineType(cfg.engine) === "antigravity"
-                ? (partial.secondaryPools ?? prev?.secondaryPools)
-                : undefined,
-            updatedAt: partial.updatedAt ?? now,
-          };
-          this.sessions.saveQuota(merged, profileId);
-          this.lastAutoQuotaAt = now;
-        }
+      if (partial) {
+        if (manual && cfg.engine !== "antigravity") resumeBackground(cfg);
+        const prev = this.sessions.getQuota(profileId);
+        const now = Date.now();
+        const merged: QuotaSnapshot = {
+          ...prev,
+          ...partial,
+          // 切回 Claude 引擎时清除历史上 Antigravity 残留的多模型池，防止弹窗继续显示 Gemini 额度
+          secondaryPools:
+            normalizeEngineType(cfg.engine) === "antigravity"
+              ? (partial.secondaryPools ?? prev?.secondaryPools)
+              : undefined,
+          updatedAt: partial.updatedAt ?? now,
+        };
+        this.sessions.saveQuota(merged, profileId);
+        this.lastAutoQuotaAt = now;
+      }
     } finally {
       this.isRefreshingQuota = false;
       this.syncState();
@@ -329,7 +332,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       id: s.id,
       title: s.title || "新对话",
       pinned: Boolean(s.pinned),
-      isRunning: this.claude.isRunning() && this.runningSessionId === s.id,
+      isRunning: this.taskState !== "idle" && this.runningSessionId === s.id,
       hasDraft: Boolean(
         (s.draftText && s.draftText.trim()) ||
           (s.draftAttachments && s.draftAttachments.length > 0)
@@ -342,7 +345,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       description: sk.description,
     }));
 
-    const anyRunning = this.claude.isRunning();
+    const anyRunning = this.runningSessionId !== undefined && this.taskState !== "idle";
     const isCurrentTabRunning =
       anyRunning && (!this.runningSessionId || this.runningSessionId === activeSession.id);
 
@@ -408,6 +411,36 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   ): Promise<void> {
     const type = String(msg.type ?? "");
 
+    // 在连接、读取 Git 信息和工作流准备之前占用任务，防止连续点击重复发送。
+    if (!["send", "retryMessage", "workflowAction", "handoffSession"].includes(type)) {
+      return this.dispatchMessage(msg, type);
+    }
+    if (this.taskState !== "idle") {
+      if (type === "send") {
+        void this.view?.webview.postMessage({ type: "restoreDraft", text: msg.text });
+      }
+      return;
+    }
+    this.taskState = "preparing";
+    try {
+      await this.dispatchMessage(msg, type);
+    } finally {
+      this.taskState = "idle";
+      this.activeRun = undefined;
+      this.runningSessionId = undefined;
+      this.streamingMessageId = undefined;
+      this.syncState();
+    }
+  }
+
+  private stopTask(): void {
+    if (this.taskState === "idle" || this.taskState === "stopping") return;
+    this.taskState = "stopping";
+    this.activeRun?.abort();
+    this.syncState();
+  }
+
+  private async dispatchMessage(msg: Record<string, unknown>, type: string): Promise<void> {
     switch (type) {
       case "ready":
         void this.refreshGitBadge(false);
@@ -477,7 +510,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
 
       case "refreshQuota":
-        await this.refreshQuota();
+        await this.refreshQuota(true);
         break;
 
       case "connect": {
@@ -494,10 +527,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (!pid) {
           return;
         }
-        if (this.activeRun) {
-          this.activeRun.abort();
-          this.activeRun = undefined;
-        }
+        this.stopTask();
         const switched = await this.profiles.switchProfile(pid);
         if (switched) {
           this.sessions.ensureActiveSessionForProfile(switched.id);
@@ -774,11 +804,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
 
       case "stop":
-        if (this.activeRun) {
-          this.activeRun.abort();
-          this.activeRun = undefined;
-          this.syncState();
-        }
+        this.stopTask();
         break;
 
       case "send": {
@@ -982,6 +1008,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     assistantMsg: ChatMessage,
     prevFailCount: number
   ): Promise<void> {
+    this.runningSessionId = session.id;
+    this.syncState();
     const bridgeState = this.bridge.getState();
     if (bridgeState.status !== "connected") {
       const ok = await this.bridge.connect(false);
@@ -1069,7 +1097,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     };
 
-    this.runningSessionId = session.id;
+    if (this.taskState === "stopping") {
+      assistantMsg.text = "_(已手动停止)_";
+      this.sessions.save();
+      return;
+    }
+    this.taskState = "running";
     this.streamingMessageId = assistantMsg.id;
     let sawLiveFiveHourQuota = false;
     const handle = this.claude.runTurn({
@@ -1147,6 +1180,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     // 若本轮流式回复未携带实时 5h 百分比，按 10 分钟冷却在后台静默查一次 0-Token /usage 自动更新
     if (
+      !assistantMsg.meta?.isError &&
       !sawLiveFiveHourQuota &&
       !assistantMsg.text.includes("_(已手动停止)_")
     ) {
@@ -1242,6 +1276,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       Boolean(oldSession.claudeSessionId) &&
       (oldSession.profileId || "default") === activeProfile.id;
 
+    if (this.taskState === "stopping") return false;
     this.isHandingOff = true;
     this.syncState();
 

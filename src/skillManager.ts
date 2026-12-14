@@ -1,3 +1,4 @@
+import { canRetryModel, recordAccessError } from "./claudeTask";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
@@ -536,6 +537,7 @@ export class SkillManager {
         child.on("error", (err) => finish({ ok: false, text: "", reason: err.message }));
         child.on("close", (code) => {
           let resultText = "";
+          let failed = false;
           for (const rawLine of stdout.split(/\r?\n/)) {
             const line = rawLine.trim();
             if (!line.startsWith("{")) continue;
@@ -553,8 +555,9 @@ export class SkillManager {
                     resultText = r.response.trim();
                   }
                 }
-              } else if (evt.type === "result" && typeof evt.result === "string") {
-                resultText = evt.result.trim();
+              } else if (evt.type === "result") {
+                failed = Boolean(evt.is_error);
+                resultText = typeof evt.result === "string" ? evt.result.trim() : "";
               }
             } catch {
               // 忽略
@@ -565,11 +568,11 @@ export class SkillManager {
             finish({ ok: false, text: "", reason: "当前额度已用完，请重置后再试。" });
             return;
           }
-          if (code !== 0 || !resultText) {
+          if (code !== 0 || failed || !resultText) {
             finish({
               ok: false,
               text: "",
-              reason: resultText || stderr.trim() || "远程分析习惯失败。",
+              reason: [resultText, stderr.trim()].filter(Boolean).join("\n") || "远程分析习惯失败。",
             });
             return;
           }
@@ -593,10 +596,14 @@ export class SkillManager {
         ? ["--model", shellQuote("gemini-4-carbon-low")]
         : ["--model", "sonnet"];
     let res = await runExtract(preferredModelArgs);
-    if (!res.ok && /model|invalid|not found|recognized/i.test(res.reason)) {
+    const retryModel = engine === "antigravity"
+      ? /model|invalid|not found|recognized/i.test(res.reason)
+      : canRetryModel(res.reason);
+    if (!res.ok && retryModel) {
       res = await runExtract([]);
     }
     if (!res.ok) {
+      if (engine !== "antigravity") recordAccessError(cfg, res.reason);
       return { ok: false, items: [], message: res.reason };
     }
 

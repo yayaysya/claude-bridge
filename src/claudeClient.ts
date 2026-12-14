@@ -1,4 +1,5 @@
-import { ChildProcess, spawn } from "child_process";
+import { REMOTE_RUNNER, canRetryModel, recordAccessError, resumeBackground, isAccessError } from "./claudeTask";
+import { spawn } from "child_process";
 import * as vscode from "vscode";
 import {
   AgentEngineType,
@@ -75,7 +76,7 @@ const TOOL_LABEL_MAP: Record<string, string> = {
  * 后续扩展 Codex 时只需实现 IAgentEngine 并在此注册即可。
  */
 export class ClaudeClient {
-  private activeChild: ChildProcess | undefined;
+  private cancelTurn: (() => void) | undefined;
   private readonly antigravityEngine: AntigravityEngine;
 
   constructor(private readonly output: { appendLine(value: string): void }) {
@@ -83,19 +84,12 @@ export class ClaudeClient {
   }
 
   public isRunning(): boolean {
-    return Boolean(this.activeChild) || this.antigravityEngine.isRunning();
+    return Boolean(this.cancelTurn) || this.antigravityEngine.isRunning();
   }
 
   public abort(): void {
     this.antigravityEngine.abort();
-    if (this.activeChild) {
-      try {
-        this.activeChild.kill("SIGTERM");
-      } catch {
-        // 忽略已退出错误
-      }
-      this.activeChild = undefined;
-    }
+    this.cancelTurn?.();
   }
 
   /** 获取指定引擎的模型预选项列表 */
@@ -132,6 +126,7 @@ export class ClaudeClient {
     return new Promise((resolve) => {
       const child = spawn("ssh", sshArgs, { stdio: ["pipe", "pipe", "pipe"] });
       let stdout = "";
+      let stderr = "";
       let settled = false;
 
       const finish = (result: Partial<QuotaSnapshot> | undefined) => {
@@ -162,8 +157,11 @@ export class ClaudeClient {
         finish(undefined);
       });
 
-      child.on("close", () => {
-        const parsed = parseUsageOutput(stdout);
+      child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+      child.on("close", (code) => {
+        if (settled) return;
+        const parsed = code === 0 ? parseUsageOutput(stdout) : undefined;
+        if (!parsed) recordAccessError(cfg, stdout + "\n" + stderr);
         if (parsed) {
           this.output.appendLine(
             `[Quota] 获取成功: 5h=${Math.round((parsed.fiveHour?.utilization ?? 0) * 100)}%, 7d=${Math.round((parsed.sevenDay?.utilization ?? 0) * 100)}%`
@@ -270,6 +268,7 @@ export class ClaudeClient {
               const evt = JSON.parse(line) as Record<string, unknown>;
               if (evt.type === "result") {
                 isErr = Boolean(evt.is_error);
+                if (isErr && evt.errors) stderr += "\n" + JSON.stringify(evt.errors);
                 if (typeof evt.result === "string") {
                   resultText = evt.result.trim();
                 }
@@ -286,9 +285,11 @@ export class ClaudeClient {
             return;
           }
           if (code !== 0 || isErr || !resultText) {
+            const failure = [resultText, stderr.trim()].filter(Boolean).join("\n");
+            recordAccessError(cfg, failure);
             finish({
               ok: false,
-              reason: resultText || stderr.trim() || "远程压缩记忆失败，请稍后重试。",
+              reason: failure || "远程压缩记忆失败，请稍后重试。",
             });
             return;
           }
@@ -338,12 +339,7 @@ export class ClaudeClient {
       "缓存已过期，采用轻量脱壳模式（Sonnet，不重读旧大上下文）压缩记忆..."
     );
     // 若远端不识别 sonnet 别名（非限流错误），自动回退不指定 --model 重试一次
-    if (
-      !res.ok &&
-      res.reason &&
-      !/额度|limit/i.test(res.reason) &&
-      /model|invalid|not found/i.test(res.reason)
-    ) {
+    if (!res.ok && res.reason && canRetryModel(res.reason)) {
       return runSummaryOnce(
         ["--no-session-persistence"],
         coldPrompt,
@@ -402,7 +398,7 @@ export class ClaudeClient {
     callbacks: ClaudeRunCallbacks;
   }): ClaudeRunHandle {
     const { cfg, prompt, images, claudeSessionId, assistantMsg, callbacks } = params;
-    this.abort();
+    if (this.isRunning()) throw new Error("上一轮任务尚未结束");
 
     if (normalizeEngineType(cfg.engine) === "antigravity") {
       return this.antigravityEngine.runTurn(params);
@@ -442,7 +438,7 @@ export class ClaudeClient {
       claudeArgs.push("--append-system-prompt", shellQuote(buildClaudeWorkspaceHint(workspacePath)));
     }
 
-    const remoteCmd = `export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"; exec ${claudeArgs.join(" ")}`;
+    const remoteCmd = `export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"; exec python3 -c ${shellQuote(REMOTE_RUNNER)} ${claudeArgs.join(" ")}`;
     const sshArgs = [
       ...buildBaseSshArgs(cfg, { batchMode: true }),
       `${cfg.sshUser}@${cfg.sshHost}`,
@@ -456,9 +452,20 @@ export class ClaudeClient {
     const child = spawn("ssh", sshArgs, {
       stdio: ["pipe", "pipe", "pipe"],
     });
-    this.activeChild = child;
 
     let aborted = false;
+    let receivedResult = false;
+    let failureReason = "";
+    let stopTimer: NodeJS.Timeout | undefined;
+    child.stdin?.on("error", (err) => this.output.appendLine(`[Claude] 输入中断：${err.message}`));
+    const abort = () => {
+      if (aborted || this.cancelTurn !== abort) return;
+      aborted = true;
+      child.stdin?.end();
+      // 断网时不能无限等远端回执，超时只结束本地连接并提示未确认。
+      stopTimer = setTimeout(() => child.kill("SIGTERM"), 10_000);
+    };
+    this.cancelTurn = abort;
     let stdoutBuffer = "";
     let stderrText = "";
     let hasReceivedTextDeltaInTurn = false;
@@ -699,6 +706,10 @@ export class ClaudeClient {
       }
 
       if (evtType === "result") {
+        receivedResult = true;
+        if (evt.is_error) {
+          failureReason = JSON.stringify([evt.result, evt.error, evt.errors]);
+        }
         if (typeof evt.session_id === "string" && evt.session_id) {
           callbacks.onSessionId(evt.session_id);
         }
@@ -762,14 +773,14 @@ export class ClaudeClient {
       child.stderr?.on("data", (chunk: Buffer) => {
         const text = chunk.toString("utf8");
         stderrText += text;
-        if (text.trim()) {
+        if (text.trim() && text.trim() !== "DDN_CLAUDE_EXIT") {
           this.output.appendLine(`[Claude stderr] ${text.trim()}`);
         }
       });
 
       child.on("error", (err) => {
-        if (this.activeChild === child) {
-          this.activeChild = undefined;
+        if (this.cancelTurn === abort) {
+          this.cancelTurn = undefined;
         }
         assistantMsg.text =
           assistantMsg.text || `启动远程 SSH 失败：${err.message}`;
@@ -779,26 +790,38 @@ export class ClaudeClient {
       });
 
       child.on("close", (code) => {
+        clearTimeout(stopTimer);
         if (stdoutBuffer.trim()) {
           handleLine(stdoutBuffer);
         }
-        if (this.activeChild === child) {
-          this.activeChild = undefined;
+        if (this.cancelTurn === abort) {
+          this.cancelTurn = undefined;
         }
+        const confirmed = stderrText.trimEnd().endsWith("DDN_CLAUDE_EXIT");
+        const details = stderrText.replace("DDN_CLAUDE_EXIT", "").trim();
         if (aborted) {
-          assistantMsg.text = assistantMsg.text
-            ? `${assistantMsg.text}\n\n_(已手动停止)_`
-            : "_(已手动停止)_";
-        } else if (code !== 0 && !assistantMsg.text.trim()) {
-          const reason = stderrText.trim() || `SSH / Claude 进程退出码 ${code}`;
-          assistantMsg.text = `执行失败：${reason}`;
+          const status = confirmed ? "_(已手动停止)_" : "连接中断，未确认远程任务已退出，请检查 VPS。";
+          assistantMsg.text = [assistantMsg.text, status].filter(Boolean).join("\n\n");
+          if (!confirmed) assistantMsg.meta = { ...assistantMsg.meta, isError: true };
+        } else if (code !== 0 || !receivedResult || assistantMsg.meta?.isError) {
+          const reason = [failureReason, details, assistantMsg.text].join("\n");
+          recordAccessError(cfg, reason);
+          if (isAccessError(reason)) {
+            this.output.appendLine("[Claude] 认证或权限异常，已暂停自动查询额度。");
+          }
+          if (!assistantMsg.text.trim()) {
+            assistantMsg.text = `执行失败：${details || "未收到完整结果，退出码 " + code}`;
+          }
           assistantMsg.meta = { ...assistantMsg.meta, isError: true };
+        } else {
+          resumeBackground(cfg);
         }
         callbacks.onUpdate();
         resolve();
       });
 
       // 含图片附件时走官方 stream-json 多模态协议；纯文本继续走原纯文本 stdin
+      let input = prompt;
       if (hasImages && images) {
         const contentBlocks: Array<Record<string, unknown>> = images.map((img) => ({
           type: "image",
@@ -816,20 +839,13 @@ export class ClaudeClient {
             content: contentBlocks,
           },
         });
-        child.stdin?.write(`${streamPayload}\n`, "utf8");
-      } else {
-        child.stdin?.write(prompt, "utf8");
+        input = streamPayload + "\n";
       }
-      child.stdin?.end();
+      // 保留 SSH 标准输入作为取消通道，CLI 收到的内容和原协议一致。
+      child.stdin?.write(JSON.stringify(input) + "\n", "utf8");
     });
 
-    return {
-      promise,
-      abort: () => {
-        aborted = true;
-        this.abort();
-      },
-    };
+    return { promise, abort };
   }
 }
 
