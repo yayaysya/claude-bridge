@@ -1,3 +1,4 @@
+import { PhoneLink } from "./phoneLink";
 import * as path from "path";
 import * as vscode from "vscode";
 import { BridgeManager, BridgeState } from "./bridgeManager";
@@ -48,6 +49,12 @@ export function activate(context: vscode.ExtensionContext): void {
     profileStore,
     skillManager
   );
+
+  // 只在用户主动配对后开启手机通信，授权随本窗口关闭而失效。
+  const phone = new PhoneLink(chatProvider, sessionStore);
+  context.subscriptions.push(phone, vscode.commands.registerCommand(
+    "claudeBridge.phone", () => phone.manage()
+  ));
 
   // 注册左侧 Agent 聊天面板
   context.subscriptions.push(

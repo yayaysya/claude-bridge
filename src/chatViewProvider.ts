@@ -237,6 +237,35 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     await vscode.commands.executeCommand("claudeBridge.chatView.focus");
   }
 
+  /** 手机仅可操作已授权窗口的当前对话，不转发 Webview 管理命令。 */
+  public get phoneBusy(): boolean {
+    return this.taskState !== "idle" || this.isHandingOff;
+  }
+
+  public get phoneSessionId(): string {
+    return this.runningSessionId ?? this.sessions.getActiveSession().id;
+  }
+
+  public phoneCommand(action: "send" | "stop", text: string): string {
+    if (action === "stop") {
+      if (!this.activeRun) return "当前没有可停止的任务";
+      this.stopTask();
+      return "";
+    }
+    const session = this.sessions.getActiveSession();
+    if (this.phoneBusy) return "当前任务还未结束";
+    if (this.bridge.getState().status !== "connected") return "请先在电脑端连接服务器";
+    if (session.draftText || session.draftAttachments?.length) return "电脑端有未发送的草稿或附件";
+    if (session.workflow?.active || session.workflowLink || this.isColdLongSession(session)) {
+      return "请在电脑端处理当前工作流或长对话";
+    }
+    if (!text || text.length > 4000 || text.startsWith("/")) return "仅支持 1 到 4000 字的普通消息";
+    void this.handleWebviewMessage({ type: "send", text }).catch(() => {
+      void vscode.window.showErrorMessage("手机任务发送失败，请查看当前会话");
+    });
+    return "";
+  }
+
   /** 向 Webview 推送完整状态快照 */
   public syncState(): void {
     if (!this.view) {

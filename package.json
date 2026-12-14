@@ -2,7 +2,7 @@
   "name": "duduniao",
   "displayName": "DuDuNiao · 渡渡鸟",
   "description": "渡渡鸟 (DuDuNiao)：第三方开源 AI 桥接工具，通过本地 DevSpace MCP 与 SSH 反向隧道连接远程 Linux VPS 上的 Claude Code 与 Google Antigravity (agy)，代码留在本地、AI 流量留在远程，提供多标签侧边栏、多主题、可视化设置中心与 4 步新机配置向导。",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "publisher": "songshouli123",
   "icon": "media/icon.png",
   "license": "MIT",
@@ -64,6 +64,10 @@
       ]
     },
     "commands": [
+      {
+        "command": "claudeBridge.phone",
+        "title": "渡渡鸟: 手机配对 / 解除授权"
+      },
       {
         "command": "claudeBridge.connect",
         "title": "渡渡鸟: 一键连接 / 重连",
@@ -354,12 +358,18 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "@types/qrcode": "^1.5.6",
     "@types/vscode": "^1.90.0",
+    "@types/ws": "^8.18.2",
     "@vscode/vsce": "^3.4.0",
     "esbuild": "^0.25.0",
     "highlight.js": "^11.12.0",
     "marked": "^15.0.0",
     "minimatch": "^10.2.6",
     "typescript": "^5.8.0"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4",
+    "ws": "^8.23.2"
   }
 }
