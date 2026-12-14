@@ -1901,8 +1901,9 @@ body {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
 }
 
-.msg-user-text {
-  white-space: pre-wrap;
+.msg-user-text.md {
+  white-space: normal;
+  --md-heading: var(--user-bubble-fg);
   word-break: break-word;
   line-height: 1.55;
   font-size: 13px;
@@ -4037,33 +4038,9 @@ body.vscode-light .codex-effort-stop.active {
   background: rgba(128, 128, 128, 0.16);
 }
 
-/* 用户气泡内的引用块样式（发送后的批注视觉更整齐） */
-.user-quote-block {
-  font-size: 12px;
-  line-height: 1.45;
-  padding: 4px 8px;
-  margin: 4px 0;
-  border-left: 3px solid rgba(255, 255, 255, 0.55);
-  border-radius: 0 6px 6px 0;
-  background: rgba(0, 0, 0, 0.12);
-  opacity: 0.92;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-body.vscode-light .user-quote-block {
-  border-left-color: rgba(0, 0, 0, 0.35);
-  background: rgba(0, 0, 0, 0.06);
-}
-
-.user-text-seg {
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.user-text-seg + .user-quote-block,
-.user-quote-block + .user-text-seg {
-  margin-top: 5px;
+.msg-user-text.md blockquote {
+  color: inherit;
+  border-left-color: currentColor;
 }
 
 /* 侧边栏居中卡片式账号登录态 */

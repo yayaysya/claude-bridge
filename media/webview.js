@@ -3312,7 +3312,7 @@ const HLJS_LANG_ALIASES = {
       return (
         '<div class="msg-user-card" data-msg-id="' + escapeHtml(m.id) + '">' +
         attHtml +
-        '<div class="msg-user-text">' + renderUserMessageText(m.text) + "</div>" +
+        '<div class="msg-user-text md">' + renderMarkdown(m.text) + "</div>" +
         timeHtml +
         "</div>"
       );
@@ -3571,46 +3571,6 @@ const HLJS_LANG_ALIASES = {
       blocks.push("补充说明：\n" + extraText);
     }
     return blocks.join("\n\n");
-  }
-
-  // 用户气泡内的引用块美化：把 "> " 开头的连续行渲染成整齐的引用块，普通消息保持原样
-  function renderUserMessageText(raw) {
-    const text = String(raw || "").replace(/\r\n/g, "\n");
-    if (!/^>/m.test(text)) {
-      return escapeHtml(text);
-    }
-    const lines = text.split("\n");
-    const chunks = [];
-    let quoteLines = [];
-    let normalLines = [];
-
-    const flushNormal = () => {
-      if (normalLines.length === 0) return;
-      const joined = normalLines.join("\n").replace(/^\n+|\n+$/g, "");
-      if (joined) {
-        chunks.push('<div class="user-text-seg">' + escapeHtml(joined) + "</div>");
-      }
-      normalLines = [];
-    };
-
-    const flushQuote = () => {
-      if (quoteLines.length === 0) return;
-      chunks.push('<div class="user-quote-block">' + escapeHtml(quoteLines.join("\n")) + "</div>");
-      quoteLines = [];
-    };
-
-    lines.forEach((line) => {
-      if (/^>\s?/.test(line)) {
-        flushNormal();
-        quoteLines.push(line.replace(/^>\s?/, ""));
-      } else {
-        flushQuote();
-        normalLines.push(line);
-      }
-    });
-    flushQuote();
-    flushNormal();
-    return chunks.join("");
   }
 
   // 在输入框上方插入待发送批注列表容器
