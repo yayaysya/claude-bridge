@@ -4065,3 +4065,99 @@ body.vscode-light .user-quote-block {
 .user-quote-block + .user-text-seg {
   margin-top: 5px;
 }
+
+/* 侧边栏居中卡片式账号登录态 */
+.sidebar-login-stage {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 14px;
+}
+
+.sidebar-login-card {
+  width: 100%;
+  max-width: 296px;
+  background: var(--surface, rgba(255, 255, 255, 0.035));
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.09));
+  border-radius: 14px;
+  padding: 22px 18px 18px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.22);
+}
+
+.sidebar-login-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg);
+  margin-bottom: 16px;
+}
+
+.sidebar-login-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 12px;
+}
+
+.sidebar-login-field label {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.sidebar-login-field input {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.13));
+  background: rgba(0, 0, 0, 0.18);
+  color: var(--fg);
+  font-size: 12.5px;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.sidebar-login-field input:focus {
+  border-color: #d06643;
+}
+
+.sidebar-login-btn {
+  width: 100%;
+  height: 35px;
+  margin-top: 4px;
+  border: none;
+  border-radius: 8px;
+  background: #cb5d38;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.sidebar-login-btn:hover:not(:disabled) {
+  background: #b84f2c;
+}
+
+.sidebar-login-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.sidebar-login-error {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: #f87171;
+  min-height: 4px;
+}
+
+.sidebar-login-foot {
+  margin-top: 12px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--muted);
+  opacity: 0.8;
+}

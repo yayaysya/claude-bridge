@@ -331,6 +331,16 @@
             "~/.claude/CLAUDE.md"
           ],
           "description": "需要同步到远程的本地规则文件路径列表"
+        },
+        "claudeBridge.cloudEndpoint": {
+          "type": "string",
+          "default": "",
+          "description": "自定义云端配置中心地址（留空使用内置默认地址）"
+        },
+        "claudeBridge.cloudApiKey": {
+          "type": "string",
+          "default": "",
+          "description": "自定义云端配置中心公开密钥（留空使用内置默认 publishable key）"
         }
       }
     }

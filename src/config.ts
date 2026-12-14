@@ -213,6 +213,11 @@ function readCompat<T>(
 }
 
 /** 读取当前插件配置 */
+/** 生成窗口级模型缓存键（按“档案 ID + 引擎类型”双维隔离，避免切换 Claude / Antigravity 时串模型） */
+function buildWindowModelKey(profileId: string, engine: AgentEngineType): string {
+  return `${profileId}:${engine}`;
+}
+
 export function getBridgeConfig(): BridgeConfig {
   const cfg = vscode.workspace.getConfiguration("claudeBridge");
   const legacy = vscode.workspace.getConfiguration("ec2Claude");
@@ -260,14 +265,15 @@ export function getBridgeConfig(): BridgeConfig {
 
   const active = activeProfileResolver ? activeProfileResolver() : undefined;
   const activeProfileKey = active?.id || "default";
+  const finalEngine = active ? normalizeEngineType(active.engine) : resolvedEngine;
   const windowModelMap = windowStateStore?.get<Record<string, string>>(
     WINDOW_MODEL_BY_PROFILE_KEY
   );
+  const windowModelKey = buildWindowModelKey(activeProfileKey, finalEngine);
   const windowModel =
-    windowModelMap && Object.prototype.hasOwnProperty.call(windowModelMap, activeProfileKey)
-      ? windowModelMap[activeProfileKey]
+    windowModelMap && Object.prototype.hasOwnProperty.call(windowModelMap, windowModelKey)
+      ? windowModelMap[windowModelKey]
       : undefined;
-  const finalEngine = active ? normalizeEngineType(active.engine) : resolvedEngine;
   const finalRemoteCli = active
     ? resolveRemoteCliPath({
         engine: finalEngine,
@@ -379,17 +385,21 @@ export async function updateWindowEffort(effort: EffortLevel): Promise<void> {
   await windowStateStore.update(WINDOW_EFFORT_KEY, effort);
 }
 
-/** 仅更新当前窗口在指定服务器档案下的模型（写入 workspaceState，不影响其他窗口） */
+/** 仅更新当前窗口在指定服务器档案与引擎下的模型（写入 workspaceState，不影响其他窗口与引擎） */
 export async function updateWindowModel(
   model: string,
-  profileId?: string
+  profileId?: string,
+  engine?: AgentEngineType
 ): Promise<void> {
   const trimmed = model.trim();
   if (!windowStateStore) {
     await updateModel(trimmed);
     return;
   }
-  const key = profileId || activeProfileResolver?.()?.id || "default";
+  const active = activeProfileResolver?.();
+  const id = profileId || active?.id || "default";
+  const resolvedEngine = normalizeEngineType(engine ?? active?.engine);
+  const key = buildWindowModelKey(id, resolvedEngine);
   const existing = windowStateStore.get<Record<string, string>>(
     WINDOW_MODEL_BY_PROFILE_KEY
   ) ?? {};

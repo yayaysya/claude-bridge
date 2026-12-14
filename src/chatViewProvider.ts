@@ -34,6 +34,11 @@ import { RulesSyncManager } from "./rulesSync";
 import { ProfileStore } from "./profileStore";
 import { SkillManager } from "./skillManager";
 import {
+  clearCloudSessionAndKey,
+  getCloudSession,
+  loginWithCloudAccount,
+} from "./cloudProfileClient";
+import {
   collectGitBadgeInfo,
   collectWorkspaceSnapshot,
   formatSnapshotForPrompt,
@@ -350,9 +355,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       anyRunning && (!this.runningSessionId || this.runningSessionId === activeSession.id);
 
     const activeEngine = normalizeEngineType(cfg.engine);
+    const cloudSess = getCloudSession();
+    const isLoggedIn = Boolean(activeProfile.sshHost && activeProfile.sshKeyPath);
+    const accountInfo = cloudSess
+      ? { account: cloudSess.account, displayName: cloudSess.displayName }
+      : isLoggedIn
+        ? { account: activeProfile.name || "已授权节点", displayName: "" }
+        : null;
+
     void this.view.webview.postMessage({
       type: "state",
       payload: {
+        isLoggedIn,
+        accountInfo,
         bridge: this.bridge.getState(),
         engine: activeEngine,
         engineLabel: getEngineDisplayName(activeEngine),
@@ -543,6 +558,38 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.syncState();
         break;
 
+      case "cloudLogin": {
+        const account = String(msg.account ?? "").trim();
+        const secret = String(msg.secret ?? "").trim();
+        const res = await loginWithCloudAccount(account, secret, this.profiles);
+        if (!res.ok) {
+          void this.view?.webview.postMessage({
+            type: "sidebarLoginResult",
+            ok: false,
+            error: res.error || "账号或密码错误",
+          });
+          break;
+        }
+        const ok = await this.bridge.connect(true);
+        void this.view?.webview.postMessage({
+          type: "sidebarLoginResult",
+          ok: true,
+          connected: ok,
+        });
+        this.syncState();
+        break;
+      }
+
+      case "cloudLogout": {
+        this.stopTask();
+        const activeKey = this.profiles.getActiveProfile().sshKeyPath;
+        this.bridge.disconnect();
+        clearCloudSessionAndKey(activeKey);
+        await this.profiles.resetToLoggedOut();
+        this.syncState();
+        break;
+      }
+
       case "openTerminal":
         this.terminal.openRemoteClaudeTerminal(getBridgeConfig());
         break;
@@ -568,7 +615,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
       case "setModel": {
         const model = String(msg.model ?? "");
-        await updateWindowModel(model, this.profiles.getActiveProfile().id);
+        const activeProf = this.profiles.getActiveProfile();
+        await updateWindowModel(model, activeProf.id, normalizeEngineType(activeProf.engine));
         this.syncState();
         break;
       }
@@ -1754,6 +1802,29 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     <div id="settingsPopover" class="popover settings-popover"></div>
 
     <main id="messages" class="messages"></main>
+
+    <!-- 未登录态居中极简卡片（完全对齐卡片式终端设计） -->
+    <section id="sidebarLoginStage" class="sidebar-login-stage" style="display:none;">
+      <div class="sidebar-login-card">
+        <div class="sidebar-login-head">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round">
+            <path d="M12 2L3 7l9 5 9-5-9-5z"/><path d="M3 7v10l9 5 9-5V7"/><path d="M12 12v10"/>
+          </svg>
+          <span>账号登录</span>
+        </div>
+        <div class="sidebar-login-field">
+          <label for="sbAccountInput">账号</label>
+          <input id="sbAccountInput" type="text" placeholder="请输入分配的账号（支持直接粘贴账号+密码）" autocomplete="off" />
+        </div>
+        <div class="sidebar-login-field">
+          <label for="sbSecretInput">密码</label>
+          <input id="sbSecretInput" type="password" placeholder="••••••••" autocomplete="off" />
+        </div>
+        <button id="sbLoginBtn" type="button" class="sidebar-login-btn">登录</button>
+        <div id="sbLoginError" class="sidebar-login-error"></div>
+        <div class="sidebar-login-foot">端到端加密安全通道 · 代码仅保留在本地</div>
+      </div>
+    </section>
 
     <div id="permPopover" class="popover menu-popover"></div>
     <div id="modelPopover" class="popover menu-popover model-popover"></div>

@@ -8,6 +8,7 @@ import {
   setExtensionRootPath,
   setWindowStateStore,
 } from "./config";
+import { getCloudSession, refreshCloudSessionOnStartup } from "./cloudProfileClient";
 import { ContextAttachment, SessionStore } from "./sessionStore";
 import { TerminalManager } from "./terminalManager";
 import { RulesSyncManager } from "./rulesSync";
@@ -475,11 +476,50 @@ export function activate(context: vscode.ExtensionContext): void {
     })
   );
 
-  // 启动时自动连接
-  const cfg = getBridgeConfig();
-  if (cfg.autoConnect) {
-    void bridgeManager.connect(false);
-  }
+  // 每次手动重连或断线自动重连前，自动向云端核对最新绑定服务器（后台换机后同事无需重登）
+  let lastCloudSyncAt = 0;
+  bridgeManager.setBeforeConnectSync(async (forceReconnect) => {
+    if (!getCloudSession()) {
+      return { status: "ok" };
+    }
+    const now = Date.now();
+    if (!forceReconnect && now - lastCloudSyncAt < 3_000) {
+      return { status: "ok" };
+    }
+    const syncRes = await refreshCloudSessionOnStartup(profileStore);
+    if (syncRes.status === "synced") {
+      lastCloudSyncAt = Date.now();
+      chatProvider.syncState();
+      if (syncRes.changed) {
+        logger.info("Cloud", "检测到后台已切换绑定服务器，已自动更新连接目标");
+      }
+      return { status: "ok" };
+    }
+    if (syncRes.status === "revoked") {
+      chatProvider.syncState();
+      void vscode.window.showWarningMessage(`渡渡鸟账号已下线：${syncRes.reason}`);
+      return { status: "revoked", reason: syncRes.reason };
+    }
+    return { status: "ok" };
+  });
+
+  // 启动时先向云端核对账号启用状态与最新绑定服务器，再自动连接
+  void (async () => {
+    const syncRes = await refreshCloudSessionOnStartup(profileStore);
+    if (syncRes.status === "synced") {
+      lastCloudSyncAt = Date.now();
+    }
+    chatProvider.syncState();
+    if (syncRes.status === "revoked") {
+      bridgeManager?.disconnect();
+      void vscode.window.showWarningMessage(`渡渡鸟账号已下线：${syncRes.reason}`);
+      return;
+    }
+    const cfg = getBridgeConfig();
+    if (cfg.autoConnect && cfg.sshHost && cfg.sshKeyPath) {
+      void bridgeManager?.connect(false);
+    }
+  })();
 }
 
 export function deactivate(): void {

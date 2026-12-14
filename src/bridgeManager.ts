@@ -80,6 +80,10 @@ export class BridgeManager implements vscode.Disposable {
   private pendingForceReconnect = false;
   private lastTunnelStderr = "";
   private activeProxy: ResolvedSshProxy | undefined;
+  /** 连接或重连前向云端核对最新绑定服务器的钩子 */
+  private beforeConnectSync?: (
+    forceReconnect: boolean
+  ) => Promise<{ status: "ok" | "revoked"; reason?: string }>;
 
   private state: BridgeState = {
     status: "disconnected",
@@ -100,6 +104,13 @@ export class BridgeManager implements vscode.Disposable {
 
   public getState(): BridgeState {
     return { ...this.state };
+  }
+
+  /** 注册连接前云端同步回调（用于在重连时自动感知后台切换的新服务器） */
+  public setBeforeConnectSync(
+    fn: (forceReconnect: boolean) => Promise<{ status: "ok" | "revoked"; reason?: string }>
+  ): void {
+    this.beforeConnectSync = fn;
   }
 
   /** 仅确保本地 DevSpace MCP 已就绪（不改动或重启当前 SSH 反向隧道） */
@@ -130,7 +141,7 @@ export class BridgeManager implements vscode.Disposable {
       this.stopManagedTunnel();
     }
 
-    const run = this.doConnect(epoch).finally(() => {
+    const run = this.doConnect(epoch, forceReconnect).finally(() => {
       this.connectingPromise = undefined;
       if (this.pendingForceReconnect && !this.manualDisconnected) {
         this.pendingForceReconnect = false;
@@ -202,17 +213,50 @@ export class BridgeManager implements vscode.Disposable {
     return this.manualDisconnected || epoch !== this.connectionEpoch;
   }
 
-  private async doConnect(epoch: number): Promise<boolean> {
+  private async doConnect(epoch: number, forceReconnect = false): Promise<boolean> {
+    if (this.beforeConnectSync) {
+      this.setState({
+        ...this.state,
+        status: "connecting",
+        detail: "正在核对最新账号与服务器配置...",
+      });
+      try {
+        const syncRes = await this.beforeConnectSync(forceReconnect);
+        if (this.isStaleConnect(epoch)) return false;
+        if (syncRes.status === "revoked") {
+          this.stopManagedTunnel();
+          this.setState({
+            status: "disconnected",
+            devspaceReady: false,
+            tunnelReady: false,
+            detail: syncRes.reason ? `账号已下线：${syncRes.reason}` : "账号已下线，请重新登录",
+            managedDevspace: false,
+            managedTunnel: false,
+          });
+          return false;
+        }
+      } catch (err) {
+        this.logger.warn("Cloud", `重连前核对云端配置异常，将继续使用本地缓存：${String(err)}`);
+      }
+    }
+
     const cfg = getBridgeConfig();
     this.setState({
       ...this.state,
       status: "connecting",
-      detail: "正在检查本地 DevSpace、代理与 SSH 隧道...",
+      detail: "正在检查代理与安全通道...",
     });
 
     // 1. 基础配置与密钥检查
     if (!cfg.sshHost || !cfg.sshUser) {
-      this.fail("SSH 主机或用户名未配置（请在可视化设置中心填写服务器地址）");
+      this.setState({
+        status: "disconnected",
+        devspaceReady: false,
+        tunnelReady: false,
+        detail: "尚未登录账号（请在侧边栏输入账号和密码登录）",
+        managedDevspace: false,
+        managedTunnel: false,
+      });
       return false;
     }
     if (!fs.existsSync(cfg.sshKeyPath)) {
@@ -330,22 +374,19 @@ export class BridgeManager implements vscode.Disposable {
     this.reconnectAttempts = 0;
     this.consecutiveHealthFailures = 0;
     const proxySuffix = this.activeProxy
-      ? ` · 经由代理 ${this.activeProxy.host}:${this.activeProxy.port}`
+      ? ` · 代理 ${this.activeProxy.host}:${this.activeProxy.port}`
       : " · 直连";
     this.setState({
       status: "connected",
       devspaceReady: true,
       tunnelReady: true,
-      detail: `已连通 ${cfg.sshHost} (127.0.0.1:${cfg.remotePort}${proxySuffix})`,
+      detail: `已连接安全通道${proxySuffix}`,
       lastConnectedAt: Date.now(),
       managedDevspace: Boolean(this.devspaceProc),
       managedTunnel: Boolean(this.tunnelProc),
       activeProxy: this.activeProxy?.display,
     });
-    this.logger.info(
-      "Bridge",
-      `连接就绪：本地 :${cfg.localPort} <-> ${cfg.sshHost}:${cfg.remotePort}${proxySuffix}`
-    );
+    this.logger.info("Bridge", `安全通道已就绪${proxySuffix}`);
     this.startHealthCheck();
     return true;
   }
@@ -386,87 +427,13 @@ export class BridgeManager implements vscode.Disposable {
     }
   }
 
-  /** 确保本地 DevSpace MCP 正常监听 */
-  private async ensureDevspace(cfg: BridgeConfig): Promise<boolean> {
-    const configUpdated = this.ensureDevspaceAntigravityRedirectAllowed();
-    const alreadyListening = await this.isTcpListening("127.0.0.1", cfg.localPort);
-    if (alreadyListening) {
-      this.logger.info(
-        "DevSpace",
-        `检测到本地端口 ${cfg.localPort} 已有 DevSpace 监听，直接复用`
-      );
-      if (configUpdated) {
-        this.logger.warn("DevSpace", "config.jsonc 已更新，需手动重启本机 DevSpace（pkill -f \"devspace serve\" 后重连）才能生效");
-      }
-      return true;
-    }
-
-    const binPath = resolveDevspaceBinary(cfg);
-    const binDir = path.dirname(binPath);
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    if (binDir && binDir !== ".") {
-      env.PATH = `${binDir}:${env.PATH ?? ""}`;
-    }
-
-    const logDir = path.join(os.homedir(), ".claude-bridge");
-    const logPath = path.join(logDir, "devspace.log");
-    let logFd: number | undefined;
-    try {
-      fs.mkdirSync(logDir, { recursive: true });
-      logFd = fs.openSync(logPath, "a");
-    } catch (err) {
-      this.logger.warn("DevSpace", `打开日志文件失败，改为忽略输出: ${String(err)}`);
-    }
-
-    this.logger.info("DevSpace", `正在启动本地 DevSpace: ${binPath} serve（输出日志: ${logPath}）`);
-    let child: ChildProcess;
-    try {
-      child = spawn(binPath, ["serve"], {
-        env,
-        shell: process.platform === "win32",
-        // 输出落盘到 ~/.claude-bridge/devspace.log，既保持后台独立运行，失败时也可排查原因
-        stdio: logFd !== undefined ? ["ignore", logFd, logFd] : "ignore",
-        // 独立于窗口运行，关闭任意窗口都不影响其他窗口；Windows 下隐藏控制台窗口，避免被误关
-        detached: true,
-        windowsHide: true,
-      });
-    } finally {
-      if (logFd !== undefined) {
-        try {
-          fs.closeSync(logFd);
-        } catch {
-          // 忽略关闭日志句柄失败
-        }
-      }
-    }
-    this.devspaceProc = child;
-    child.unref();
-    child.on("error", err => this.logger.error("DevSpace", err.message));
-    child.on("exit", (code, signal) => {
-      this.logger.warn("DevSpace", `进程退出 code=${code} signal=${signal}`);
-      if (this.devspaceProc === child) {
-        this.devspaceProc = undefined;
-      }
-      if (!this.manualDisconnected && this.state.status === "connected") {
-        const latest = getBridgeConfig();
-        this.fail(`本地 DevSpace 意外退出 (code=${code})，正在自动重连...`);
-        this.scheduleReconnectIfNeeded(latest);
-      }
-    });
-
-    for (let i = 0; i < 24; i++) {
-      if (child.exitCode !== null) {
-        this.logger.error("DevSpace", `启动后提前退出 (code=${child.exitCode})，请查看日志: ${logPath}`);
-        return false;
-      }
-      const ready = await this.isTcpListening("127.0.0.1", cfg.localPort);
-      if (ready) {
-        return true;
-      }
-      await this.delay(500);
-    }
-    this.logger.error("DevSpace", `等待端口 ${cfg.localPort} 就绪超时，请查看日志: ${logPath}`);
-    return false;
+  /** 已切换为插件内置工作区 MCP（/mcp/devspace），无需外部安装或启动 devspace serve */
+  private async ensureDevspace(_cfg: BridgeConfig): Promise<boolean> {
+    this.logger.info(
+      "DevSpace",
+      "已启用插件内置工作区 MCP（免安装 Node/DevSpace 与 /mcp 授权）"
+    );
+    return true;
   }
 
   /**
@@ -577,15 +544,13 @@ export class BridgeManager implements vscode.Disposable {
         "-o",
         "ExitOnForwardFailure=yes",
         "-R",
-        `127.0.0.1:${cfg.remotePort}:127.0.0.1:${cfg.localPort}`,
-        "-R",
         `127.0.0.1:${remoteGatewayPort}:127.0.0.1:${localGatewayPort}`,
         `${cfg.sshUser}@${cfg.sshHost}`,
       ];
 
       this.logger.info(
         "Tunnel",
-        `启动 SSH 反向隧道: ${cfg.sshUser}@${cfg.sshHost} (R :${cfg.remotePort}->:${cfg.localPort}, R :${remoteGatewayPort}->:${localGatewayPort}${this.activeProxy ? `, via ${this.activeProxy.display}` : ", direct"})`
+        `启动 SSH 反向隧道: ${cfg.sshUser}@${cfg.sshHost} (R :${remoteGatewayPort}->:${localGatewayPort}${this.activeProxy ? `, via ${this.activeProxy.display}` : ", direct"})`
       );
       const child = spawn("ssh", sshArgs, {
         stdio: ["ignore", "pipe", "pipe"],
@@ -702,11 +667,13 @@ export class BridgeManager implements vscode.Disposable {
         this.triggerHealthReconnect("服务器配置已变更，正在切换连接...");
         return;
       }
-      const localOk = await this.isTcpListening("127.0.0.1", cfg.localPort);
+      const localGwPort = this.localMcps.getGatewayPort();
+      const localOk =
+        localGwPort > 0 && (await this.isTcpListening("127.0.0.1", localGwPort));
       if (this.healthTimer !== timer || this.manualDisconnected) return;
       if (!localOk) {
-        this.logger.error("HealthCheck", `本地 DevSpace 端口 ${cfg.localPort} 未监听，立即触发重连`);
-        this.triggerHealthReconnect("本地 DevSpace 停止响应，正在重连...");
+        this.logger.error("HealthCheck", `本窗口内置 MCP 网关未监听，立即触发重连`);
+        this.triggerHealthReconnect("本地内置 MCP 网关停止响应，正在重连...");
         return;
       }
 
@@ -927,19 +894,14 @@ export class BridgeManager implements vscode.Disposable {
     }
   }
 
-  /** 单趟 SSH 同时探测远端 DevSpace (:remotePort) 与本地 MCP 网关 (:remoteGatewayPort/health) */
+  /** 单趟 SSH 探测远端内置 MCP 网关 (:remoteGatewayPort/health) 是否连通且属于本机 */
   private probeRemoteBridge(
     cfg: BridgeConfig,
     remoteGatewayPort: number,
     timeoutMs = 18_000
   ): Promise<BridgeProbeResult> {
     const startAt = Date.now();
-    const marker = "__DDN_GW__";
-    const remoteCmd = [
-      `code=$(curl -sS -m 5 -o /dev/null -w "%{http_code}" http://127.0.0.1:${cfg.remotePort}/mcp 2>&1 || true)`,
-      `health=$(curl -sS -m 4 http://127.0.0.1:${remoteGatewayPort}/health 2>/dev/null || true)`,
-      `printf '%s\\n${marker}\\n%s' "$code" "$health"`,
-    ].join("; ");
+    const remoteCmd = `curl -sS -m 5 http://127.0.0.1:${remoteGatewayPort}/health 2>&1 || true`;
 
     return new Promise((resolve) => {
       const args = [
@@ -967,23 +929,19 @@ export class BridgeManager implements vscode.Disposable {
           return;
         }
 
-        const rawOut = stdout ?? "";
-        const sepIdx = rawOut.indexOf(marker);
-        const rawCodePart = (sepIdx >= 0 ? rawOut.slice(0, sepIdx) : rawOut).trim();
-        const healthPart = sepIdx >= 0 ? rawOut.slice(sepIdx + marker.length).trim() : "";
-
-        // curl 报错时 stderr 会混进 rawCodePart，提取末尾 3 位 HTTP 状态码
-        const codeMatch = rawCodePart.match(/(\d{3})$/);
-        const httpCode = codeMatch ? codeMatch[1] : "";
-        const mcpOk = httpCode !== "" && httpCode !== "000";
-
+        const healthPart = (stdout ?? "").trim();
         let gatewayOk = false;
         let remoteGatewayId: string | undefined;
-        if (healthPart) {
+        let mcpOk = false;
+        let httpCode = "000";
+
+        if (healthPart.startsWith("{")) {
           try {
-            const parsed = JSON.parse(healthPart) as { id?: unknown };
+            const parsed = JSON.parse(healthPart) as { ok?: unknown; id?: unknown };
             if (typeof parsed.id === "string" && parsed.id.trim()) {
               remoteGatewayId = parsed.id.trim();
+              mcpOk = true;
+              httpCode = "200";
               gatewayOk = remoteGatewayId === this.localMcps.machineId;
             }
           } catch {
@@ -993,11 +951,10 @@ export class BridgeManager implements vscode.Disposable {
 
         let errorText = "";
         if (!mcpOk) {
-          const cleaned = rawCodePart.replace(/\d{3}$/, "").trim();
           errorText =
-            cleaned ||
+            healthPart ||
             (stderr ?? "").trim() ||
-            `远程 127.0.0.1:${cfg.remotePort} 无响应 (HTTP ${httpCode || "000"})`;
+            `远程网关 127.0.0.1:${remoteGatewayPort} 无响应`;
         } else if (!gatewayOk) {
           errorText = remoteGatewayId
             ? `远程网关 127.0.0.1:${remoteGatewayPort}/health 属于另一台在线设备 (${remoteGatewayId} != ${this.localMcps.machineId})`

@@ -371,6 +371,65 @@ export class ProfileStore {
     return { ...target };
   }
 
+  /** 用云端下发的唯一账号配置替换本地档案，若同主机已存在则保留原 ID 以无缝继承历史会话 */
+  public async replaceWithSingleCloudProfile(
+    data: Omit<ServerProfile, "id">
+  ): Promise<ServerProfile> {
+    this.reloadFromDiskIfNeeded();
+    const cleanHost = data.sshHost.trim();
+    const matchedExisting = this.profiles.find(
+      (p) => p.sshHost.trim().toLowerCase() === cleanHost.toLowerCase()
+    );
+    const keepId = matchedExisting?.id || this.profiles[0]?.id || "cloud_active";
+    const eng = normalizeEngineType(data.engine);
+    const single: ServerProfile = {
+      id: keepId,
+      name: data.name.trim() || "云端账号",
+      engine: eng,
+      sshHost: data.sshHost.trim(),
+      sshUser: data.sshUser.trim() || "ubuntu",
+      sshPort: Number(data.sshPort) || 22,
+      sshKeyPath: data.sshKeyPath.trim(),
+      sshProxy: data.sshProxy.trim() || "auto",
+      remotePort: Number(data.remotePort) || 7676,
+      remoteClaudePath: resolveRemoteCliPath({
+        engine: eng,
+        remoteClaudePath: data.remoteClaudePath,
+      }),
+      model: (data.model || "").trim(),
+    };
+    this.profiles = [single];
+    this.defaultActiveProfileId = single.id;
+    this.windowProfileId = single.id;
+    await this.workspaceState?.update(WINDOW_PROFILE_STATE_KEY, single.id);
+    this.persist();
+    this.changeEmitter.fire({ ...single });
+    return { ...single };
+  }
+
+  /** 退出登录并清空本地所有服务器连接参数 */
+  public async resetToLoggedOut(): Promise<void> {
+    const blank: ServerProfile = {
+      id: "default",
+      name: "未登录",
+      engine: "claude",
+      sshHost: "",
+      sshUser: "ubuntu",
+      sshPort: 22,
+      sshKeyPath: "",
+      sshProxy: "auto",
+      remotePort: 7676,
+      remoteClaudePath: "claude",
+      model: "",
+    };
+    this.profiles = [blank];
+    this.defaultActiveProfileId = blank.id;
+    this.windowProfileId = blank.id;
+    await this.workspaceState?.update(WINDOW_PROFILE_STATE_KEY, blank.id);
+    this.persist();
+    this.changeEmitter.fire({ ...blank });
+  }
+
   /** 删除指定档案（至少保留 1 个） */
   public async deleteProfile(
     profileId: string

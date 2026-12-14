@@ -25,6 +25,7 @@ import {
 } from "./config";
 import { BridgeLogger } from "./logger";
 import { BUILTIN_FAST_MCP_NAME, getSearchBackendLabel, handleBuiltinFastMcpRpc } from "./builtinFastMcp";
+import { BUILTIN_WORKSPACE_MCP_NAME, handleBuiltinWorkspaceMcpRpc } from "./builtinWorkspaceMcp";
 
 /** 单条本地 stdio MCP 服务配置（持久化存储在 ~/.claude-bridge/local-mcps.json） */
 export interface LocalMcpServerConfig {
@@ -402,7 +403,11 @@ export class LocalMcpManager implements vscode.Disposable {
       listening: Boolean(this.httpServer && this.listenPort > 0),
       localGatewayPort: this.getGatewayPort(),
       remoteGatewayPort: deriveMcpGatewayPort(cfg.remotePort),
-      runningWorkers: [BUILTIN_FAST_MCP_NAME, ...Array.from(this.workers.keys())],
+      runningWorkers: [
+        BUILTIN_WORKSPACE_MCP_NAME,
+        BUILTIN_FAST_MCP_NAME,
+        ...Array.from(this.workers.keys()),
+      ],
     };
   }
 
@@ -655,9 +660,14 @@ export class LocalMcpManager implements vscode.Disposable {
     const engine = normalizeEngineType(cfg.engine);
 
     const userEnabledNames = this.servers
-      .filter((s) => s.enabled && s.name !== BUILTIN_FAST_MCP_NAME)
+      .filter(
+        (s) =>
+          s.enabled &&
+          s.name !== BUILTIN_FAST_MCP_NAME &&
+          s.name !== BUILTIN_WORKSPACE_MCP_NAME
+      )
       .map((s) => s.name);
-    const enabledNames = [BUILTIN_FAST_MCP_NAME, ...userEnabledNames];
+    const enabledNames = [BUILTIN_WORKSPACE_MCP_NAME, BUILTIN_FAST_MCP_NAME, ...userEnabledNames];
 
     const disabledNames = new Set<string>([
       ...this.servers.filter((s) => !s.enabled).map((s) => s.name),
@@ -840,10 +850,12 @@ if d["agy"]:
 
       const serverName = match[1].toLowerCase();
       const isBuiltinFast = serverName === BUILTIN_FAST_MCP_NAME;
-      const srvCfg = isBuiltinFast
+      const isBuiltinWorkspace = serverName === BUILTIN_WORKSPACE_MCP_NAME;
+      const isBuiltin = isBuiltinFast || isBuiltinWorkspace;
+      const srvCfg = isBuiltin
         ? undefined
         : this.servers.find((s) => s.name === serverName && s.enabled);
-      if (!isBuiltinFast && !srvCfg) {
+      if (!isBuiltin && !srvCfg) {
         res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ error: `Local MCP '${serverName}' is not configured or disabled` }));
         return;
@@ -888,36 +900,38 @@ if d["agy"]:
         return;
       }
 
-      if (isBuiltinFast) {
+      if (isBuiltin) {
+        const sessionHeader = isBuiltinWorkspace ? "devspace-builtin" : "ddn-fast-builtin";
+        const handler = isBuiltinWorkspace ? handleBuiltinWorkspaceMcpRpc : handleBuiltinFastMcpRpc;
         if (Array.isArray(parsed)) {
           const responses: Array<Record<string, unknown>> = [];
           for (const item of parsed) {
-            const out = await handleBuiltinFastMcpRpc(item as Record<string, unknown>);
+            const out = await handler(item as Record<string, unknown>);
             if (out) {
               responses.push(out);
             }
           }
           if (responses.length === 0) {
-            res.writeHead(202, { "Mcp-Session-Id": "ddn-fast-builtin" });
+            res.writeHead(202, { "Mcp-Session-Id": sessionHeader });
             res.end();
           } else {
             res.writeHead(200, {
               "Content-Type": "application/json; charset=utf-8",
-              "Mcp-Session-Id": "ddn-fast-builtin",
+              "Mcp-Session-Id": sessionHeader,
             });
             res.end(JSON.stringify(responses));
           }
           return;
         }
-        const out = await handleBuiltinFastMcpRpc(parsed as Record<string, unknown>);
+        const out = await handler(parsed as Record<string, unknown>);
         if (!out) {
-          res.writeHead(202, { "Mcp-Session-Id": "ddn-fast-builtin" });
+          res.writeHead(202, { "Mcp-Session-Id": sessionHeader });
           res.end();
           return;
         }
         res.writeHead(200, {
           "Content-Type": "application/json; charset=utf-8",
-          "Mcp-Session-Id": "ddn-fast-builtin",
+          "Mcp-Session-Id": sessionHeader,
         });
         res.end(JSON.stringify(out));
         return;

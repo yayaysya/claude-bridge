@@ -1422,65 +1422,24 @@ const HLJS_LANG_ALIASES = {
     }).join("");
 
     settingsPopover.innerHTML =
-      '<div class="theme-picker-block">' +
-      '<div class="theme-picker-title">界面主题（含 Markdown 样式）</div>' +
-      '<div class="theme-picker-grid">' + themeChipsHtml + "</div>" +
-      "</div>" +
-      '<div class="popover-divider"></div>' +
       '<div class="setting-row" id="openFullSettingsRow">' +
       '<div class="setting-row-text">' +
-      '<span class="setting-row-title">打开可视化设置中心...</span>' +
-      '<span class="setting-row-desc">服务器、规则、Skill 库、记忆与习惯提炼</span>' +
-      "</div>" +
-      "</div>" +
-      '<div class="setting-row" id="openWizardRow">' +
-      '<div class="setting-row-text">' +
-      '<span class="setting-row-title">新机配置向导 (4 步部署)</span>' +
-      '<span class="setting-row-desc">一键配置新 VPS 与免客户端网页登录画面</span>' +
+      '<span class="setting-row-title">打开个人偏好设置...</span>' +
+      '<span class="setting-row-desc">账号状态、外观主题、规则与本地扩展</span>' +
       "</div>" +
       "</div>" +
       '<div class="setting-row" id="openTerminalRow">' +
       '<div class="setting-row-text">' +
       '<span class="setting-row-title">打开原生远程 CLI 终端</span>' +
-      '<span class="setting-row-desc">首次 /mcp 授权或手动执行远程 CLI 时使用</span>' +
-      "</div>" +
-      "</div>" +
-      '<div class="setting-row" id="openLogFileRow">' +
-      '<div class="setting-row-text">' +
-      '<span class="setting-row-title">查看诊断日志 (bridge.log)</span>' +
-      '<span class="setting-row-desc">排查断线原因、网络耗时与代理状态</span>' +
+      '<span class="setting-row-desc">手动执行远程 CLI 交互命令时使用</span>' +
       "</div>" +
       "</div>";
 
-    settingsPopover.querySelectorAll("[data-chat-theme]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const nextTheme = btn.dataset.chatTheme || "claude";
-        applyChatTheme(nextTheme);
-        if (currentState) currentState.chatTheme = nextTheme;
-        renderSettingsPopover(currentState || { chatTheme: nextTheme });
-        vscode.postMessage({ type: "setChatTheme", theme: nextTheme });
-      });
-    });
-
-    const openLogRow = document.getElementById("openLogFileRow");
-    if (openLogRow) {
-      openLogRow.addEventListener("click", () => {
-        closePopovers();
-        vscode.postMessage({ type: "openLogFile" });
-      });
-    }
     const openFullRow = document.getElementById("openFullSettingsRow");
     if (openFullRow) {
       openFullRow.addEventListener("click", () => {
         closePopovers();
         vscode.postMessage({ type: "openSettings" });
-      });
-    }
-    const openWizardRow = document.getElementById("openWizardRow");
-    if (openWizardRow) {
-      openWizardRow.addEventListener("click", () => {
-        closePopovers();
-        vscode.postMessage({ type: "openSetupWizard" });
       });
     }
     const openTerminalRow = document.getElementById("openTerminalRow");
@@ -1493,54 +1452,26 @@ const HLJS_LANG_ALIASES = {
   }
 
   function renderServerPopover(state) {
-    const profiles = state.profiles || [];
-    const activeId = (state.activeProfile && state.activeProfile.id) || "default";
-    const listHtml = profiles
-      .map((p) => {
-        const selected = p.id === activeId;
-        const engTag = p.engine === "antigravity" ? "AGY" : "Claude";
-        const portTag = p.remotePort && Number(p.remotePort) !== 7676 ? ":" + p.remotePort : "";
-        const quotaBadge =
-          typeof p.quota5h === "number" ? " · 5h " + p.quota5h + "%" : "";
-        const desc = engTag + " · " + (p.sshHost || "未配置 IP") + portTag + quotaBadge;
-        return (
-          '<div class="menu-option ' + (selected ? "selected" : "") + '" data-switch-profile="' + escapeHtml(p.id) + '">' +
-          '<div class="menu-opt-text">' +
-          '<span class="menu-opt-title">' + escapeHtml(p.name) + "</span>" +
-          '<span class="menu-opt-desc">' + escapeHtml(desc) + "</span>" +
-          "</div>" +
-          '<span class="menu-check">' + (selected ? "✓" : "") + "</span>" +
-          "</div>"
-        );
-      })
-      .join("");
-
     const bridgeStatus = (state.bridge && state.bridge.status) || "disconnected";
+    const accLabel = (state.accountInfo && state.accountInfo.account) || "未登录";
     const reconnectLabel =
-      bridgeStatus === "disconnected" ? "重新连接当前服务器" : "刷新重连当前服务器";
+      bridgeStatus === "disconnected" ? "重新连接安全通道" : "刷新重连安全通道";
     const disconnectRowHtml =
-      bridgeStatus !== "disconnected"
-        ? '<div class="setting-row" id="srvDisconnectRow"><div class="setting-row-text"><span class="setting-row-title">断开当前连接</span><span class="setting-row-desc">断开隧道并停止自动重连</span></div></div>'
+      state.isLoggedIn && bridgeStatus !== "disconnected"
+        ? '<div class="setting-row" id="srvDisconnectRow"><div class="setting-row-text"><span class="setting-row-title">断开当前连接</span><span class="setting-row-desc">暂停安全通道与自动重连</span></div></div>'
         : "";
+    const logoutRowHtml = state.isLoggedIn
+      ? '<div class="setting-row" id="srvLogoutRow"><div class="setting-row-text"><span class="setting-row-title">退出当前账号</span><span class="setting-row-desc">清除本机会话与临时凭证</span></div></div>'
+      : "";
 
     serverPopover.innerHTML =
-      '<div class="popover-header"><span>切换远程服务器</span><span>' + profiles.length + "</span></div>" +
-      listHtml +
-      '<div class="popover-divider"></div>' +
-      '<div class="setting-row" id="srvReconnectRow"><div class="setting-row-text"><span class="setting-row-title">' + reconnectLabel + "</span></div></div>" +
+      '<div class="popover-header"><span>当前账号</span><span>' + escapeHtml(accLabel) + "</span></div>" +
+      (state.isLoggedIn
+        ? '<div class="setting-row" id="srvReconnectRow"><div class="setting-row-text"><span class="setting-row-title">' + reconnectLabel + "</span></div></div>"
+        : "") +
       disconnectRowHtml +
-      '<div class="setting-row" id="srvManageRow"><div class="setting-row-text"><span class="setting-row-title">管理 / 新增服务器...</span></div></div>';
-
-    serverPopover.querySelectorAll("[data-switch-profile]").forEach((el) => {
-      el.addEventListener("click", () => {
-        const pid = el.dataset.switchProfile;
-        closePopovers();
-        if (pid && pid !== activeId) {
-          flushDraftNow();
-          vscode.postMessage({ type: "switchProfile", profileId: pid });
-        }
-      });
-    });
+      '<div class="setting-row" id="srvManageRow"><div class="setting-row-text"><span class="setting-row-title">个人偏好设置...</span></div></div>' +
+      logoutRowHtml;
 
     const reconRow = document.getElementById("srvReconnectRow");
     if (reconRow) {
@@ -1561,6 +1492,13 @@ const HLJS_LANG_ALIASES = {
       manageRow.addEventListener("click", () => {
         closePopovers();
         vscode.postMessage({ type: "openSettings" });
+      });
+    }
+    const logoutRow = document.getElementById("srvLogoutRow");
+    if (logoutRow) {
+      logoutRow.addEventListener("click", () => {
+        closePopovers();
+        vscode.postMessage({ type: "cloudLogout" });
       });
     }
   }
@@ -2788,12 +2726,26 @@ const HLJS_LANG_ALIASES = {
     }
     sessionTitleText.textContent = (state.activeSession && state.activeSession.title) || "新对话";
 
+    // 未登录时展示侧边栏居中登录卡片，隐藏聊天流与底部输入框
+    const loginStage = document.getElementById("sidebarLoginStage");
+    const composerOuter = document.querySelector(".composer-outer");
+    const isLoggedIn = Boolean(state.isLoggedIn);
+    if (loginStage && composerOuter && messagesEl) {
+      loginStage.style.display = isLoggedIn ? "none" : "flex";
+      messagesEl.style.display = isLoggedIn ? "" : "none";
+      composerOuter.style.display = isLoggedIn ? "" : "none";
+      if (tabStrip && !isLoggedIn) {
+        tabStrip.style.display = "none";
+      }
+    }
+
     const st = state.bridge.status;
-    const pName = (state.activeProfile && state.activeProfile.name) || "";
-    const hasMulti = (state.profiles || []).length > 1;
-    statusDot.className = "dot " + st;
-    if (st === "connected") {
-      statusText.textContent = hasMulti && pName ? pName : "已连接";
+    const accName = (state.accountInfo && state.accountInfo.account) || "";
+    statusDot.className = "dot " + (isLoggedIn ? st : "disconnected");
+    if (!isLoggedIn) {
+      statusText.textContent = "未登录";
+    } else if (st === "connected") {
+      statusText.textContent = accName || "已连接";
     } else if (st === "connecting") {
       statusText.textContent = "连接中...";
     } else if (st === "error") {
@@ -2802,7 +2754,7 @@ const HLJS_LANG_ALIASES = {
       statusText.textContent = "已断开";
     }
     statusBtn.title =
-      (pName ? pName + " · " : "") + (state.bridge.detail || "") + "（点击切换服务器、断开或重连）";
+      (accName ? accName + " · " : "") + (state.bridge.detail || "") + "（点击管理连接或偏好设置）";
 
     // 底部权限/模型胶囊（始终保持用户自选权限，不强行覆盖，确保全工程搜索畅通且命中缓存）
     const activePerm = PERM_OPTIONS.find((p) => p.value === state.permissionMode) || PERM_OPTIONS[0];
@@ -3976,6 +3928,87 @@ const HLJS_LANG_ALIASES = {
       !(e.target && e.target.closest && e.target.closest("[data-review-edit]"))
     ) {
       closeInlineCommentPopover();
+    }
+  });
+
+  // 侧边栏居中登录卡片事件（支持一键粘贴“账号：xxx 密码：yyy”自动拆分）
+  const sbAccountInput = document.getElementById("sbAccountInput");
+  const sbSecretInput = document.getElementById("sbSecretInput");
+  const sbLoginBtn = document.getElementById("sbLoginBtn");
+  const sbLoginError = document.getElementById("sbLoginError");
+
+  function trySmartSplitCredentials(rawText) {
+    const text = String(rawText || "").trim();
+    const labeled = text.match(/账号\s*[:：]\s*([A-Za-z0-9._-]+)[\s,/|]+(?:密码|密钥)\s*[:：]\s*(\S+)/);
+    if (labeled) {
+      return { account: labeled[1], secret: labeled[2] };
+    }
+    const pair = text.match(/^([A-Za-z0-9._-]{2,64})\s*[:/|\s]\s*(\S{4,128})$/);
+    if (pair && !text.includes("@")) {
+      return { account: pair[1], secret: pair[2] };
+    }
+    return null;
+  }
+
+  if (sbAccountInput && sbSecretInput) {
+    sbAccountInput.addEventListener("paste", (e) => {
+      const clip = (e.clipboardData && e.clipboardData.getData("text")) || "";
+      const parsed = trySmartSplitCredentials(clip);
+      if (parsed) {
+        e.preventDefault();
+        sbAccountInput.value = parsed.account;
+        sbSecretInput.value = parsed.secret;
+      }
+    });
+  }
+
+  function submitSidebarLogin() {
+    if (!sbAccountInput || !sbSecretInput || !sbLoginBtn) return;
+    let account = sbAccountInput.value.trim();
+    let secret = sbSecretInput.value.trim();
+    if (account && !secret) {
+      const split = trySmartSplitCredentials(account);
+      if (split) {
+        account = split.account;
+        secret = split.secret;
+        sbAccountInput.value = account;
+        sbSecretInput.value = secret;
+      }
+    }
+    if (!account || !secret) {
+      if (sbLoginError) sbLoginError.textContent = "请输入账号和密码";
+      return;
+    }
+    if (sbLoginError) sbLoginError.textContent = "";
+    sbLoginBtn.disabled = true;
+    sbLoginBtn.textContent = "正在登录...";
+    vscode.postMessage({ type: "cloudLogin", account, secret });
+  }
+
+  if (sbLoginBtn) {
+    sbLoginBtn.addEventListener("click", submitSidebarLogin);
+  }
+  if (sbSecretInput) {
+    sbSecretInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submitSidebarLogin();
+      }
+    });
+  }
+
+  window.addEventListener("message", (ev) => {
+    const m = ev.data;
+    if (m && m.type === "sidebarLoginResult") {
+      if (sbLoginBtn) {
+        sbLoginBtn.disabled = false;
+        sbLoginBtn.textContent = "登录";
+      }
+      if (!m.ok && sbLoginError) {
+        sbLoginError.textContent = m.error || "登录失败，请核对账号和密码";
+      } else if (m.ok && sbSecretInput) {
+        sbSecretInput.value = "";
+      }
     }
   });
 
