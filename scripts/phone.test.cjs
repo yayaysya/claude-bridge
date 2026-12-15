@@ -82,6 +82,18 @@ async function until(predicate) {
 const commands = [];
 const chat = {
   phoneBusy:false, phoneSessionId:"demo",
+  phoneContext() {
+    return {supportsHandoff:true, isHandingOff:!!this.compressing,
+      sessionCacheInfo:{messageCount:25,lastReplyAt:1234,contextTokens:130000},
+      quota:{fiveHour:{utilization:0.25}}};
+  },
+  async phoneHandoff() {
+    commands.push(["handoff"]);
+    this.phoneBusy = this.compressing = true;
+    await delay(100);
+    this.phoneBusy = this.compressing = false;
+    return true;
+  },
   phoneCommand(op, text, image) {
     this.phoneBusy = op === "send";
     commands.push(image ? [op,text,image] : [op,text]);
@@ -186,6 +198,17 @@ test("手机首次授权、重启恢复、防止串工程和重复执行、跨�
   await until(()=>states.at(-1).receipt===photo);
   assert.equal(states.at(-1).error,"");
   assert.deepEqual(commands.pop(),["send","截图",bytes]);
+  send("stop",{version:states.at(-1).version});
+  await until(()=>!states.at(-1).busy);
+  assert.deepEqual(commands.pop(),["stop",""]);
+  assert.equal(states.at(-1).sessionCacheInfo.messageCount,25);
+  assert.equal(states.at(-1).quota.fiveHour.utilization,0.25);
+  const before = states.at(-1).version;
+  send("handoff",{version:before});
+  send("handoff",{version:before});
+  await until(()=>states.some(s=>s.receipt===before && s.isHandingOff));
+  await until(()=>states.at(-1).receipt===before && !states.at(-1).busy);
+  assert.deepEqual(commands.pop(),["handoff"]);
   const latest = states.at(-1).version;
   new PhoneDevices("fixture",root).revoke(fingerprint(phone));
   send("send",{version:latest,text:"revoked"});

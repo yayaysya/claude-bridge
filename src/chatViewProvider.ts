@@ -246,6 +246,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return this.runningSessionId ?? this.sessions.getActiveSession().id;
   }
 
+  private cacheInfo(session: ReturnType<SessionStore["getActiveSession"]>, quota: QuotaSnapshot | undefined, newest: boolean) {
+    return {
+      lastReplyAt: this.resolveSessionLastReplyAt(session) || null,
+      contextTokens: session.lastContextTokens || (newest && session.messages.length >= 20 ? quota?.lastContextTokens : 0) || 0,
+      contextWindow: session.lastContextWindow || quota?.lastContextWindow || 200000,
+      messageCount: session.messages.length,
+      hasRemoteSession: Boolean(session.claudeSessionId),
+    };
+  }
+
+  public phoneContext(session: ReturnType<SessionStore["getActiveSession"]>) {
+    const profile = this.profiles.getActiveProfile();
+    const quota = this.sessions.getQuota(profile.id);
+    const ordered = this.sessions.listSessions();
+    const continued = ordered.some(s => s.handoff?.sourceSessionId === session.id);
+    const windowInfo = (w: QuotaSnapshot["fiveHour"]) =>
+      w && { utilization: w.utilization, resetsAt: w.resetsAt };
+    return {
+      sessionCacheInfo: this.cacheInfo(session, quota, ordered[0]?.id === session.id),
+      isHandingOff: this.isHandingOff,
+      continuedToSession: continued ? {} : null,
+      supportsHandoff: !continued && !session.workflow?.active && !session.workflowLink &&
+        session.messages.length > 0 && (session.profileId || "default") === profile.id,
+      quota: quota && { fiveHour: windowInfo(quota.fiveHour), sevenDay: windowInfo(quota.sevenDay), updatedAt: quota.updatedAt },
+    };
+  }
+
+  public async phoneHandoff(): Promise<boolean> {
+    const session = this.sessions.getActiveSession();
+    if (this.phoneBusy || this.phoneSessionId !== session.id ||
+        !this.phoneContext(session).supportsHandoff || this.bridge.getState().status !== "connected") return false;
+    return this.handleHandoffToNewSession(true);
+  }
+
   public phoneCommand(action: "send" | "stop", text: string, image?: Buffer): string {
     if (action === "stop") {
       if (!this.activeRun) return "当前没有可停止的任务";
@@ -322,29 +356,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }));
 
     // 计算当前会话的「最近一次成功回复时间」与「上下文估算大小」，供前端展示缓存冷热预警
-    let effectiveLastReplyAt = activeSession.lastReplyAt ?? 0;
-    if (!effectiveLastReplyAt) {
-      for (let i = activeSession.messages.length - 1; i >= 0; i--) {
-        const m = activeSession.messages[i];
-        if (m.role === "assistant" && !m.meta?.isError && (m.text || "").trim()) {
-          effectiveLastReplyAt = m.timestamp;
-          break;
-        }
-      }
-    }
-    let effectiveContextTokens = activeSession.lastContextTokens ?? 0;
-    if (
-      !effectiveContextTokens &&
-      activeSession.messages.length >= 20 &&
-      activeProfileQuota?.lastContextTokens &&
-      sessionSummaries[0]?.id === activeSession.id
-    ) {
-      effectiveContextTokens = activeProfileQuota.lastContextTokens;
-    }
-    const effectiveContextWindow =
-      activeSession.lastContextWindow ||
-      activeProfileQuota?.lastContextWindow ||
-      200000;
+    const sessionCacheInfo = this.cacheInfo(activeSession, activeProfileQuota, sessionSummaries[0]?.id === activeSession.id);
 
     const editor = vscode.window.activeTextEditor;
     let activeEditor:
@@ -427,13 +439,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         quota: activeProfileQuota,
         isRefreshingQuota: this.isRefreshingQuota,
         isHandingOff: this.isHandingOff,
-        sessionCacheInfo: {
-          lastReplyAt: effectiveLastReplyAt || null,
-          contextTokens: effectiveContextTokens || 0,
-          contextWindow: effectiveContextWindow,
-          messageCount: activeSession.messages.length,
-          hasRemoteSession: Boolean(activeSession.claudeSessionId),
-        },
+        sessionCacheInfo,
         workspacePath: getActiveWorkspacePath() ?? "",
         gitBadge: this.gitBadge ?? null,
         activeEditor,
@@ -1319,7 +1325,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /**
    * 压缩记忆并开新对话（由远程 Claude 总结；热缓存复用 1 折缓存，冷缓存自动剥离冗余由轻模型独立总结，绝不触发冷缓存大额扣费）
    */
-  private async handleHandoffToNewSession(): Promise<boolean> {
+  private async handleHandoffToNewSession(fromPhone = false): Promise<boolean> {
     if (this.claude.isRunning() || this.isHandingOff) {
       return false;
     }
@@ -1389,6 +1395,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return false;
       }
 
+      if (fromPhone && (this.sessions.getActiveSession().id !== oldSession.id ||
+          this.profiles.getActiveProfile().id !== activeProfile.id)) return false;
       const oldTitle = (oldSession.title || "上一轮对话").replace(/^接续：/, "").trim();
       const newSession = this.sessions.createSession(activeProfile.id);
       const nextTitle = `接续：${oldTitle}`;

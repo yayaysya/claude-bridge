@@ -18,7 +18,7 @@ function fixture(name, content) {
   fs.writeFileSync(file, content, { mode: 0o700 });
   return file;
 }
-const vscode = fixture("vscode.js", "exports.workspace = {};");
+const vscode = fixture("vscode.js", "exports.workspace = {getConfiguration:()=>({get:(_,fallback)=>fallback,inspect:()=>undefined})};");
 const bundle = path.join(dir, "test.cjs");
 buildSync({
   stdin: {
@@ -175,4 +175,33 @@ echo '{"type":"result","result":"已收到图片"}'`);
   assert.equal(content[0].source.media_type,"image/jpeg");
   assert.equal(content[0].source.data,base64);
   assert.deepEqual(content[1],{type:"text",text:"查看截图"});
+});
+
+test("手机压缩使用完整会话统计，不泄露摘要，避免重复压缩", async () => {
+  const view = Object.create(ChatViewProvider.prototype);
+  const session = {id:"a",title:"原对话",profileId:"p",messages:Array.from({length:24},
+    ()=>({role:"assistant",text:"已回复",timestamp:1234}))};
+  const sessions = [session];
+  view.taskState = "idle";
+  view.profiles = {getActiveProfile:()=>({id:"p"})};
+  view.sessions = {
+    getActiveSession:()=>sessions[0],listSessions:()=>sessions,
+    getQuota:()=>({fiveHour:{utilization:0.4,resetsAt:4000000000},lastContextTokens:130000}),
+    createSession:()=>{sessions.unshift({id:"b",messages:[]});return sessions[0];},save(){}
+  };
+  view.bridge = {getState:()=>({status:"connected"})};
+  view.claude = {isRunning:()=>false,generateHandoffSummary:async()=>({ok:true,summary:"内部摘要"})};
+  view.syncState = view.maybeAutoRefreshQuotaAfterTurn = ()=>{};
+  const info = view.phoneContext(session);
+  assert.equal(info.sessionCacheInfo.messageCount,24);
+  assert.equal(info.sessionCacheInfo.lastReplyAt,1234);
+  assert.equal(info.sessionCacheInfo.contextTokens,130000);
+  assert.equal(info.quota.fiveHour.utilization,0.4);
+  const request = view.phoneHandoff();
+  assert.equal(view.phoneBusy,true);
+  assert.equal(await view.phoneHandoff(),false);
+  assert.equal(await request,true);
+  assert.equal(sessions[0].handoff.sourceSessionId,"a");
+  assert.equal(view.phoneContext(session).supportsHandoff,false);
+  assert.equal(JSON.stringify(view.phoneContext(session)).includes("内部摘要"),false);
 });

@@ -247,7 +247,7 @@ export class PhoneLink {
       this.peers.set(phone, peer);
       return this.sync(peer, true);
     }
-    if (op !== "send" && op !== "stop" && op !== "image") return;
+    if (op !== "send" && op !== "stop" && op !== "image" && op !== "handoff") return;
     const active = this.peers.get(phone);
     if (!active || active.nonce !== nonce || !this.refreshVersion()) return;
     if (command.version !== this.version) {
@@ -272,6 +272,19 @@ export class PhoneLink {
     this.version = randomUUID();
     const upload = active.image;
     active.image = undefined;
+    if (op === "handoff") {
+      if (this.chat.phoneBusy) return this.sync(peer, true, "当前任务还未结束", receipt);
+      const result = this.chat.phoneHandoff().catch(() => false);
+      // 压缩可能超过手机回执超时。先确认受理，完成后同步新会话。
+      if (this.chat.phoneBusy) this.sync(peer, true, "", receipt);
+      const ok = await result;
+      const current = this.peers.get(phone);
+      if (current?.nonce === nonce && this.devices === devices && this.target === identity() &&
+          !this.validating && Date.now() < this.nextValidation && devices.allowed(phone)) {
+        this.sync(current, true, ok ? "" : "压缩未完成，请检查电脑端连接、额度及当前对话。", receipt);
+      }
+      return;
+    }
     let image: Buffer | undefined;
     if (op === "send" && hash !== undefined) {
       const data = upload?.chunks.join("") ?? "";
@@ -303,6 +316,7 @@ export class PhoneLink {
     if (!session) return;
     const last = session.messages.at(-1);
     const state = {
+      ...this.chat.phoneContext(session),
       account: getCloudSession()?.account, title: session.title,
       busy: this.chat.phoneBusy, version: this.version, error, receipt, supportsImage: true,
       messages: session.messages.slice(-6).map(m => ({
