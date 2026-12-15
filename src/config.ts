@@ -222,6 +222,7 @@ export function getBridgeConfig(): BridgeConfig {
   const cfg = vscode.workspace.getConfiguration("claudeBridge");
   const legacy = vscode.workspace.getConfiguration("ec2Claude");
 
+  const proxySetting = cfg.inspect<string>("sshProxy");
   const permissionMode = readCompat<string>(
     cfg,
     legacy,
@@ -295,9 +296,10 @@ export function getBridgeConfig(): BridgeConfig {
     sshKeyPath: expandHomePath(
       active ? active.sshKeyPath : readCompat<string>(cfg, legacy, "sshKeyPath", "")
     ),
-    sshProxy: active
-      ? active.sshProxy.trim() || "auto"
-      : readCompat<string>(cfg, legacy, "sshProxy", "auto").trim(),
+    // 用户明确选择的线路优先，未设置时保留服务器档案的策略。
+    sshProxy: (proxySetting?.workspaceFolderValue ?? proxySetting?.workspaceValue ??
+      proxySetting?.globalValue ?? active?.sshProxy ??
+      readCompat<string>(cfg, legacy, "sshProxy", "auto")).trim() || "auto",
     localPort: readCompat<number>(cfg, legacy, "localPort", 7676),
     remotePort: active
       ? Number(active.remotePort) || 7676

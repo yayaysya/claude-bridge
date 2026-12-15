@@ -3,6 +3,16 @@
   const $ = (id) => document.getElementById(id);
 
   let currentPrefs = {};
+  const proxyMode = $("proxyMode");
+  const proxyAddress = $("proxyAddress");
+  function showProxyAddress() {
+    proxyAddress.hidden = proxyMode.value !== "custom";
+  }
+  proxyMode.addEventListener("change", showProxyAddress);
+  $("saveProxy").addEventListener("click", () => {
+    const value = proxyMode.value === "custom" ? proxyAddress.value.trim() : proxyMode.value;
+    vscode.postMessage({ type: "saveSshProxy", value });
+  });
   let toastTimer = null;
 
   function esc(str) {
@@ -179,7 +189,16 @@
 
     if (msg.type === "state") {
       const p = msg.payload;
+      const previousProxy = currentPrefs.sshProxy;
       currentPrefs = p.preferences || {};
+      const proxy = currentPrefs.sshProxy;
+      if (proxy !== previousProxy) {
+        const mode = proxy.toLowerCase();
+        proxyMode.value = ["off", "none", "direct"].includes(mode) ? "off" :
+          mode === "auto" ? "auto" : "custom";
+        proxyAddress.value = proxyMode.value === "custom" ? proxy : "http://127.0.0.1:7890";
+        showProxyAddress();
+      }
       if (currentPrefs.chatTheme) {
         document.body.dataset.theme = currentPrefs.chatTheme;
       }

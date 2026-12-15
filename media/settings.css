@@ -223,6 +223,7 @@ body {
   color: var(--fg-secondary);
 }
 
+select,
 input[type="text"],
 input[type="password"] {
   height: 36px;

@@ -487,12 +487,8 @@ export class BridgeManager implements vscode.Disposable {
         reason: this.classifyDisconnectReason("cannot listen to port", null, null),
       };
     }
-    // auto 代理模式下若初始 SSH 握手本身就超时失败，立即交由上层切换直连，不再白等 40 秒
-    if (
-      !initialProbe.sshOk &&
-      this.activeProxy &&
-      (cfg.sshProxy || "auto").toLowerCase() === "auto"
-    ) {
+    // 超时只能说明探测未完成，不能据此认定远端端口空闲。
+    if (!initialProbe.sshOk || initialProbe.errorText?.includes("curl: (28)")) {
       return {
         ok: false,
         reason: this.classifyDisconnectReason(initialProbe.errorText, null, null),
@@ -511,21 +507,30 @@ export class BridgeManager implements vscode.Disposable {
       if (this.isStaleConnect(epoch)) {
         return { ok: false, reason: "已手动断开", skipDirectFallback: true };
       }
+      hasLock = this.tryAcquireTunnelLock(lockPath);
+    }
+    if (!hasLock) {
+      return { ok: false, skipDirectFallback: true, reason: "其他窗口正在建立隧道，稍后重试" };
+    }
+
+    try {
+      // 第一次探测与拿锁之间可能已有其他窗口建好隧道，持锁后再确认。
       const recheck = await this.probeRemoteBridge(cfg, remoteGatewayPort, 15_000);
       if (this.isStaleConnect(epoch)) {
         return { ok: false, reason: "已手动断开", skipDirectFallback: true };
       }
-      if (recheck.mcpOk && recheck.gatewayOk) {
-        this.logger.info(
-          "Tunnel",
-          `已复用其他窗口刚建立的远程隧道 (:${cfg.remotePort} / :${remoteGatewayPort})`
-        );
+      if (recheck.gatewayOk) {
+        this.logger.info("Tunnel", "已复用其他窗口刚建立的远程隧道");
         return { ok: true, reason: "" };
       }
-      hasLock = this.tryAcquireTunnelLock(lockPath);
-    }
-
-    try {
+      if (!recheck.sshOk || recheck.mcpOk || recheck.errorText?.includes("curl: (28)")) {
+        return {
+          ok: false,
+          skipDirectFallback: recheck.mcpOk,
+          portOccupiedByOther: Boolean(recheck.remoteGatewayId),
+          reason: recheck.errorText || "远程隧道状态暂时无法确认",
+        };
+      }
       // 3. 新建本窗口隧道，同时转发 DevSpace 与本窗口网关（旧隧道刚关闭时稍等远端释放端口）
       if (this.tunnelProc) {
         this.stopManagedTunnel();
@@ -635,9 +640,7 @@ export class BridgeManager implements vscode.Disposable {
         reason: detailReason,
       };
     } finally {
-      if (hasLock) {
-        this.releaseTunnelLock(lockPath);
-      }
+      this.releaseTunnelLock(lockPath);
     }
   }
 
@@ -713,10 +716,8 @@ export class BridgeManager implements vscode.Disposable {
         `远程探测失败 (${this.consecutiveHealthFailures}/3) | ${probe.errorText || `HTTP ${probe.httpCode}`} (${probe.elapsedMs}ms) | 诊断=${reason}`
       );
 
-      // 复用其他窗口隧道时（本窗口没有隧道进程），失败通常意味着那个窗口已关闭，立即重连接管；
-      // 本窗口自己的隧道则连续失败 3 次才重连，避免跨洋网络抖动误杀
-      const sharingOtherWindow = !this.tunnelProc;
-      if (sharingOtherWindow || this.consecutiveHealthFailures >= 3) {
+      // 共享窗口也等待连续三次失败，避免网络抖动时同时抢占远端端口。
+      if (this.consecutiveHealthFailures >= 3) {
         this.consecutiveHealthFailures = 0;
         this.triggerHealthReconnect(`${reason}，正在自动重连...`);
       }
@@ -824,12 +825,12 @@ export class BridgeManager implements vscode.Disposable {
     return path.join(lockDir, `tunnel-${hash}.lock`);
   }
 
-  /** 判断锁文件是否已过期（超过 45 秒或持锁进程已退出） */
+  /** 判断锁文件是否已过期（超过 3 分钟或持锁进程已退出） */
   private isTunnelLockStale(lockPath: string): boolean {
     try {
       const raw = fs.readFileSync(lockPath, "utf8");
       const parsed = JSON.parse(raw) as { pid?: number; ts?: number };
-      if (!parsed.ts || Date.now() - parsed.ts > 45_000) {
+      if (!parsed.ts || Date.now() - parsed.ts > 180_000) {
         return true;
       }
       if (typeof parsed.pid === "number" && parsed.pid > 0) {
@@ -843,7 +844,9 @@ export class BridgeManager implements vscode.Disposable {
       }
       return false;
     } catch {
-      return true;
+      // 新锁可能尚未写完，异常退出遗留的空文件也要能过期。
+      const stat = fs.statSync(lockPath, { throwIfNoEntry: false });
+      return Boolean(stat && Date.now() - stat.mtimeMs > 180_000);
     }
   }
 
@@ -860,7 +863,8 @@ export class BridgeManager implements vscode.Disposable {
         return true;
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
-          return true;
+          this.logger.error("Tunnel", "创建隧道锁失败：" + String(err));
+          return false;
         }
         if (attempt === 0 && this.isTunnelLockStale(lockPath)) {
           this.releaseTunnelLock(lockPath);
@@ -901,7 +905,7 @@ export class BridgeManager implements vscode.Disposable {
     timeoutMs = 18_000
   ): Promise<BridgeProbeResult> {
     const startAt = Date.now();
-    const remoteCmd = `curl -sS -m 5 http://127.0.0.1:${remoteGatewayPort}/health 2>&1 || true`;
+    const remoteCmd = `curl -sS -m 10 http://127.0.0.1:${remoteGatewayPort}/health 2>&1 || true`;
 
     return new Promise((resolve) => {
       const args = [

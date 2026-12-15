@@ -7,6 +7,7 @@ import {
   getBridgeConfig,
   getEngineDisplayName,
   normalizeEngineType,
+  resolveSshProxy,
   updateBridgeConfigValues,
   updateChatTheme,
 } from "./config";
@@ -156,6 +157,7 @@ export class SettingsPanel {
         engineLabel: getEngineDisplayName(engine),
         bridge: this.bridge.getState(),
         preferences: {
+          sshProxy: cfg.sshProxy,
           chatTheme: cfg.chatTheme,
           autoConnect: cfg.autoConnect,
           autoReconnect: cfg.autoReconnect,
@@ -230,6 +232,22 @@ export class SettingsPanel {
         this.bridge.disconnect();
         this.syncState();
         this.postToast(true, "已断开连接并暂停自动重连。");
+        break;
+      }
+
+      case "saveSshProxy": {
+        const sshProxy = String(msg.value ?? "").trim();
+        const cfg = getBridgeConfig();
+        if (sshProxy !== "off" && sshProxy !== "auto" &&
+            (!/^((http|socks5):\/\/)?[\w.-]+:\d+$/i.test(sshProxy) ||
+             !resolveSshProxy({ ...cfg, sshProxy }))) {
+          this.postToast(false, "请填写 HTTP 或 SOCKS5 代理地址，例如 http://127.0.0.1:7890");
+          break;
+        }
+        await updateBridgeConfigValues({ sshProxy });
+        this.syncState();
+        const saved = getBridgeConfig().sshProxy === sshProxy;
+        this.postToast(saved, saved ? "已保存，已连接的窗口会在切换线路时重连。" : "当前工作区覆盖了用户设置，请检查 sshProxy。");
         break;
       }
 
@@ -424,6 +442,19 @@ export class SettingsPanel {
     </section>
 
     <!-- 卡片 3：偏好设置开关卡 -->
+    <section class="pref-card">
+      <h2 class="card-title">SSH 连接方式</h2>
+      <div class="input-group">
+        <select id="proxyMode" aria-label="SSH 连接方式">
+          <option value="auto">自动（读取环境变量，失败时可直连）</option>
+          <option value="off">直连（不使用代理）</option>
+          <option value="custom">指定代理（仅使用代理）</option>
+        </select>
+        <input id="proxyAddress" type="text" aria-label="代理地址" placeholder="http://127.0.0.1:7890" hidden>
+        <div class="switch-desc">支持 HTTP 和 SOCKS5。切换线路会重连已连接的窗口，请先等当前任务结束。</div>
+        <button id="saveProxy" type="button" class="btn-subtle">保存连接方式</button>
+      </div>
+    </section>
     <section class="pref-card">
       <h2 class="card-title">偏好设置</h2>
       <div class="switch-list">

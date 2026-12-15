@@ -6,6 +6,7 @@ import { ChatViewProvider, CodeReviewInput } from "./chatViewProvider";
 import { ClaudeClient } from "./claudeClient";
 import {
   getBridgeConfig,
+  setRuntimeDirectFallback,
   setExtensionRootPath,
   setWindowStateStore,
 } from "./config";
@@ -474,6 +475,12 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("claudeBridge.sshProxy")) {
+        setRuntimeDirectFallback(getBridgeConfig(), false);
+        if (bridgeManager?.getState().status === "connected") {
+          void bridgeManager.connect(true);
+        }
+      }
       if (
         e.affectsConfiguration("claudeBridge") ||
         e.affectsConfiguration("ec2Claude")
