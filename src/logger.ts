@@ -76,7 +76,7 @@ export class BridgeLogger implements vscode.Disposable {
     const ts =
       `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ` +
       `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}.${pad(now.getMilliseconds(), 3)}`;
-    const line = `[${ts}] [${level}] [${scope}] ${message}`;
+    const line = `[${ts}] [${level}] [${scope}] [pid=${process.pid}] ${message}`;
 
     this.channel.appendLine(line);
 

@@ -39,6 +39,8 @@ export interface BridgeState {
 
 interface BridgeProbeResult {
   sshOk: boolean;
+  /** 远端 curl 的退出码；7 表示未能连接，28 表示请求超时。 */
+  curlCode?: number;
   mcpOk: boolean;
   gatewayOk: boolean;
   /** 远端网关 /health 返回的设备身份 ID（用于识别端口是否被另一台在线电脑占用） */
@@ -79,6 +81,24 @@ export class BridgeManager implements vscode.Disposable {
   private connectingPromise: Promise<boolean> | undefined;
   private pendingForceReconnect = false;
   private lastTunnelStderr = "";
+  private lastGatewayOkAt = 0;
+
+  /** 同一窗口的一轮连接及其后续心跳共用编号，便于从多窗口日志还原时间线。 */
+  private trace(message: string, epoch = this.connectionEpoch): void {
+    this.logger.info("连接诊断", `轮次=${epoch} ${message}`);
+  }
+
+  /** 断线当刻只测本地端口，不等待检测结果再启动重连。 */
+  private async traceLocalPorts(epoch: number): Promise<void> {
+    const proxy = this.activeProxy;
+    const port = this.localMcps.getGatewayPort();
+    const [localOk, proxyOk] = await Promise.all([
+      port > 0 && this.isTcpListening("127.0.0.1", port),
+      proxy && this.isTcpListening(proxy.host, proxy.port),
+    ]);
+    const proxyState = proxy ? (proxyOk ? "可连接" : "不可连接") : "直连";
+    this.trace(`断线快照 本机网关=${port}/${localOk ? "可连接" : "不可连接"} 代理端口=${proxyState}`, epoch);
+  }
   private activeProxy: ResolvedSshProxy | undefined;
   /** 连接或重连前向云端核对最新绑定服务器的钩子 */
   private beforeConnectSync?: (
@@ -135,6 +155,8 @@ export class BridgeManager implements vscode.Disposable {
     this.clearReconnectTimer();
     this.stopHealthCheck();
     const epoch = ++this.connectionEpoch;
+    this.lastGatewayOkAt = 0;
+    this.trace(`开始连接 强制重连=${forceReconnect} 自动重试次数=${this.reconnectAttempts}`);
 
     if (forceReconnect) {
       this.logger.info("Bridge", "触发强制重连，正在重置当前管理的 SSH 隧道");
@@ -221,7 +243,9 @@ export class BridgeManager implements vscode.Disposable {
         detail: "正在核对最新账号与服务器配置...",
       });
       try {
+        const syncStart = Date.now();
         const syncRes = await this.beforeConnectSync(forceReconnect);
+        this.trace(`云端配置核对=${syncRes.status} 耗时=${Date.now() - syncStart}ms`, epoch);
         if (this.isStaleConnect(epoch)) return false;
         if (syncRes.status === "revoked") {
           this.stopManagedTunnel();
@@ -281,12 +305,14 @@ export class BridgeManager implements vscode.Disposable {
     const isAutoProxy = (cfg.sshProxy || "auto").toLowerCase() === "auto";
     const candidateProxy = resolveSshProxy(cfg);
     if (candidateProxy) {
+      const proxyStart = Date.now();
       const proxyAlive = await this.isTcpListening(
         candidateProxy.host,
         candidateProxy.port,
         1200
       );
       if (this.isStaleConnect(epoch)) return false;
+      this.trace(`代理端口检测=${proxyAlive ? "成功" : "失败"} 模式=${isAutoProxy ? "自动" : "指定"} 耗时=${Date.now() - proxyStart}ms`);
       if (proxyAlive) {
         this.activeProxy = candidateProxy;
         this.logger.info("Proxy", `检测到可用代理，SSH 将经由 ${candidateProxy.display} 连接`);
@@ -437,10 +463,47 @@ export class BridgeManager implements vscode.Disposable {
   }
 
   /**
-   * 确保远端 DevSpace 与 MCP 网关两个转发端口都连回本机。
-   * 远端端口已通且网关身份属于本机（本窗口或本机其他窗口）时直接复用；多窗口并发重连时通过本机锁错峰，
-   * 避免同时轰炸 sshd 或争抢同一远端端口。
+   * SSH 已通但反向网关超时时，等待原隧道恢复或端口释放。
+   * 等待期间不持建隧道锁，不切换代理，不消耗整条 SSH 连接的重试次数。
    */
+  private async probeBeforeTunnel(
+    cfg: BridgeConfig,
+    port: number,
+    epoch: number
+  ): Promise<BridgeProbeResult> {
+    let probe = await this.probeRemoteBridge(cfg, port, 20_000);
+    // 一轮断线只额外等一次，避免每次自动重试都再等待三分钟。
+    if (probe.curlCode !== 28 || !cfg.autoReconnect || this.reconnectAttempts !== 1 ||
+        this.isStaleConnect(epoch)) {
+      return probe;
+    }
+
+    const detail = `SSH 已连通，远端网关 :${port} 响应超时，正在等待隧道恢复或端口释放`;
+    this.logger.warn("Tunnel", detail);
+    this.setState({ ...this.state, status: "connecting", detail });
+    const deadline = Date.now() + 180_000;
+    while (probe.curlCode === 28 && Date.now() < deadline) {
+      if (this.isStaleConnect(epoch) || this.pendingForceReconnect) break;
+      await this.delay(2000);
+      if (this.isStaleConnect(epoch) || this.pendingForceReconnect) break;
+      probe = await this.probeRemoteBridge(cfg, port, 15_000, 4);
+    }
+    return probe;
+  }
+
+  /** 仅在确认远端端口无法连接后尝试绑定，其他错误保留原始诊断。 */
+  private probeFailure(probe: BridgeProbeResult): EnsureTunnelResult {
+    return {
+      ok: false,
+      skipDirectFallback: probe.sshOk,
+      portOccupiedByOther: Boolean(probe.remoteGatewayId),
+      reason: probe.sshOk
+        ? probe.errorText
+        : this.classifyDisconnectReason(probe.errorText, null, null),
+    };
+  }
+
+  /** 复用本机网关，或在持有跨窗口互斥锁后建立 SSH 反向隧道。 */
   private async ensureTunnel(
     cfg: BridgeConfig,
     localGatewayPort: number,
@@ -458,8 +521,7 @@ export class BridgeManager implements vscode.Disposable {
       this.stopManagedTunnel();
     }
 
-    // 1. 单趟 SSH 同时探测远端 DevSpace 与 MCP 网关：已通且属于本机则直接复用
-    const initialProbe = await this.probeRemoteBridge(cfg, remoteGatewayPort, 15_000);
+    const initialProbe = await this.probeBeforeTunnel(cfg, remoteGatewayPort, epoch);
     if (this.isStaleConnect(epoch)) {
       return { ok: false, reason: "已手动断开", skipDirectFallback: true };
     }
@@ -468,36 +530,18 @@ export class BridgeManager implements vscode.Disposable {
         "Tunnel",
         this.tunnelProc
           ? "本窗口隧道仍然可用，直接复用"
-          : `远程 :${cfg.remotePort} / :${remoteGatewayPort} 已由本机其他窗口连通，直接复用`
+          : `远端网关 :${remoteGatewayPort} 已由本机其他窗口连通，直接复用`
       );
       return { ok: true, reason: "" };
     }
-    if (initialProbe.mcpOk && !initialProbe.gatewayOk && !this.tunnelProc) {
-      if (initialProbe.remoteGatewayId) {
-        return {
-          ok: false,
-          portOccupiedByOther: true,
-          skipDirectFallback: true,
-          reason: `远程端口 :${cfg.remotePort} 正被另一台在线设备占用（对方设备 ID: ${initialProbe.remoteGatewayId}，本机: ${this.localMcps.machineId}）。已停止自动重连，请先断开那台设备的连接，或改用不同的远程端口后再手动重连`,
-        };
-      }
-      return {
-        ok: false,
-        skipDirectFallback: true,
-        reason: this.classifyDisconnectReason("cannot listen to port", null, null),
-      };
-    }
-    // 超时只能说明探测未完成，不能据此认定远端端口空闲。
-    if (!initialProbe.sshOk || initialProbe.errorText?.includes("curl: (28)")) {
-      return {
-        ok: false,
-        reason: this.classifyDisconnectReason(initialProbe.errorText, null, null),
-      };
+    if (initialProbe.curlCode !== 7) {
+      return this.probeFailure(initialProbe);
     }
 
     // 2. 多窗口建隧道互斥锁：若同机其他窗口正在为同一服务器建隧道，等待其完成并直接复用
     const lockPath = this.getTunnelLockPath(cfg);
     let hasLock = this.tryAcquireTunnelLock(lockPath);
+    this.trace(`首次获取隧道锁=${hasLock}`);
     if (!hasLock) {
       this.logger.info(
         "Tunnel",
@@ -508,6 +552,7 @@ export class BridgeManager implements vscode.Disposable {
         return { ok: false, reason: "已手动断开", skipDirectFallback: true };
       }
       hasLock = this.tryAcquireTunnelLock(lockPath);
+      this.trace(`等待后获取隧道锁=${hasLock}`);
     }
     if (!hasLock) {
       return { ok: false, skipDirectFallback: true, reason: "其他窗口正在建立隧道，稍后重试" };
@@ -523,13 +568,8 @@ export class BridgeManager implements vscode.Disposable {
         this.logger.info("Tunnel", "已复用其他窗口刚建立的远程隧道");
         return { ok: true, reason: "" };
       }
-      if (!recheck.sshOk || recheck.mcpOk || recheck.errorText?.includes("curl: (28)")) {
-        return {
-          ok: false,
-          skipDirectFallback: recheck.mcpOk,
-          portOccupiedByOther: Boolean(recheck.remoteGatewayId),
-          reason: recheck.errorText || "远程隧道状态暂时无法确认",
-        };
+      if (recheck.curlCode !== 7) {
+        return this.probeFailure(recheck);
       }
       // 3. 新建本窗口隧道，同时转发 DevSpace 与本窗口网关（旧隧道刚关闭时稍等远端释放端口）
       if (this.tunnelProc) {
@@ -557,14 +597,17 @@ export class BridgeManager implements vscode.Disposable {
         "Tunnel",
         `启动 SSH 反向隧道: ${cfg.sshUser}@${cfg.sshHost} (R :${remoteGatewayPort}->:${localGatewayPort}${this.activeProxy ? `, via ${this.activeProxy.display}` : ", direct"})`
       );
+      const startedAt = Date.now();
       const child = spawn("ssh", sshArgs, {
         stdio: ["ignore", "pipe", "pipe"],
       });
       this.tunnelProc = child;
+      this.trace(`启动隧道 SSH进程=${child.pid} 远端端口=${remoteGatewayPort} 本地端口=${localGatewayPort}`);
       this.tunnelTargetKey = targetKey;
       child.on("error", err => this.logger.error("SSH Tunnel", err.message));
 
       child.stderr?.on("data", (buf: Buffer) => {
+        if (this.tunnelProc !== child) return;
         const line = buf.toString("utf8").trim();
         if (line) {
           this.lastTunnelStderr = line;
@@ -573,6 +616,10 @@ export class BridgeManager implements vscode.Disposable {
       });
 
       child.on("exit", (code, signal) => {
+        if (this.tunnelProc !== child) return;
+        const lastOk = this.lastGatewayOkAt ? (Date.now() - this.lastGatewayOkAt) + "ms" : "尚未成功";
+        this.trace(`隧道退出 SSH进程=${child.pid} 距上次网关正常=${lastOk} 连续失败=${this.consecutiveHealthFailures}`, epoch);
+        void this.traceLocalPorts(epoch);
         const reason = this.classifyDisconnectReason(
           this.lastTunnelStderr,
           code,
@@ -580,9 +627,8 @@ export class BridgeManager implements vscode.Disposable {
         );
         this.logger.warn(
           "SSH Tunnel",
-          `隧道进程退出 code=${code} signal=${signal} | 诊断=${reason}`
+          `隧道进程运行 ${Math.round((Date.now() - startedAt) / 1000)} 秒后退出 code=${code} signal=${signal} | 诊断=${reason}`
         );
-        if (this.tunnelProc !== child) return;
         this.tunnelProc = undefined;
         this.tunnelTargetKey = undefined;
         if (!this.manualDisconnected && this.state.status === "connected") {
@@ -592,7 +638,7 @@ export class BridgeManager implements vscode.Disposable {
         }
       });
 
-      // 等待远程双端口同时就绪（每轮仅走一趟 SSH，避免两次串行探测放大网络抖动）
+      // 反向转发就绪后还需校验网关身份。
       let lastProbe: BridgeProbeResult | undefined;
       for (let i = 0; i < 5; i++) {
         await this.delay(i === 0 ? 1800 : 2000);
@@ -628,6 +674,9 @@ export class BridgeManager implements vscode.Disposable {
         );
       }
 
+      if (!this.lastTunnelStderr && lastProbe?.sshOk && lastProbe.curlCode !== 7) {
+        return this.probeFailure(lastProbe);
+      }
       const rawErr = this.lastTunnelStderr || lastProbe?.errorText || "";
       const detailReason = this.classifyDisconnectReason(
         rawErr,
@@ -708,8 +757,8 @@ export class BridgeManager implements vscode.Disposable {
       }
 
       this.consecutiveHealthFailures += 1;
-      const reason = probe.mcpOk
-        ? "本窗口远程网关检查失败"
+      const reason = probe.sshOk
+        ? "SSH 已连通，反向隧道或本地网关未就绪"
         : this.classifyDisconnectReason(probe.errorText, null, null);
       this.logger.warn(
         "HealthCheck",
@@ -784,6 +833,7 @@ export class BridgeManager implements vscode.Disposable {
   private stopManagedTunnel(): void {
     if (this.tunnelProc) {
       try {
+        this.trace(`插件主动停止隧道 SSH进程=${this.tunnelProc.pid}`);
         this.tunnelProc.kill("SIGTERM");
       } catch {
         // 忽略已退出进程错误
@@ -902,10 +952,16 @@ export class BridgeManager implements vscode.Disposable {
   private probeRemoteBridge(
     cfg: BridgeConfig,
     remoteGatewayPort: number,
-    timeoutMs = 18_000
+    timeoutMs = 18_000,
+    curlTimeoutSeconds = 10
   ): Promise<BridgeProbeResult> {
     const startAt = Date.now();
-    const remoteCmd = `curl -sS -m 10 http://127.0.0.1:${remoteGatewayPort}/health 2>&1 || true`;
+    // 保留 curl 退出码，避免把 SSH 成功后的网关超时报成代理故障。
+    const epoch = this.connectionEpoch;
+    const route = this.activeProxy ? "代理" : "直连";
+    // 计时单独输出到 stderr，不混入网关响应，也不记录响应正文。
+    const timing = "%{stderr}DDN_TIME=%{http_code},%{time_connect},%{time_starttransfer},%{time_total}";
+    const remoteCmd = `curl --noproxy '*' -sS -m ${curlTimeoutSeconds} -w '${timing}' http://127.0.0.1:${remoteGatewayPort}/health`;
 
     return new Promise((resolve) => {
       const args = [
@@ -918,17 +974,31 @@ export class BridgeManager implements vscode.Disposable {
       ];
       execFile("ssh", args, { timeout: timeoutMs }, (err, stdout, stderr) => {
         const elapsedMs = Date.now() - startAt;
+        const timingPattern = /DDN_TIME=(\d{3}),([\d.]+),([\d.]+),([\d.]+)/;
+        const metrics = timingPattern.exec(stderr);
+        const detail = metrics
+          ? `HTTP=${metrics[1]} 远端连接/首字节/总计(秒)=${metrics[2]}/${metrics[3]}/${metrics[4]}`
+          : "未收到远端计时";
+        const status = err?.killed ? "超时" : err?.code ?? 0;
+        const summary = `网关探测 线路=${route} 端口=${remoteGatewayPort} 总耗时=${elapsedMs}ms 限时=${timeoutMs}ms 退出码=${status} ${detail}`;
         if (err) {
+          this.trace(summary, epoch);
+          // SSH 连接本身失败返回 255；其他正常退出码来自远端命令。
+          const curlCode = typeof err.code === "number" && err.code !== 255
+            ? err.code : undefined;
           const errDetail =
-            (stderr ?? "").trim() ||
-            (err.killed ? `探测超时 (>${timeoutMs}ms)` : err.message);
+            stderr.replace(timingPattern, "").trim() ||
+            (err.killed ? `探测超时 (>${timeoutMs}ms)` : `SSH 探测失败，退出码=${status}`);
           resolve({
-            sshOk: false,
+            sshOk: curlCode !== undefined,
+            curlCode,
             mcpOk: false,
             gatewayOk: false,
             httpCode: "",
             elapsedMs,
-            errorText: errDetail,
+            errorText: curlCode === 28
+              ? `SSH 已连通，远端网关 :${remoteGatewayPort} 在 ${curlTimeoutSeconds} 秒内未响应`
+              : errDetail,
           });
           return;
         }
@@ -937,7 +1007,7 @@ export class BridgeManager implements vscode.Disposable {
         let gatewayOk = false;
         let remoteGatewayId: string | undefined;
         let mcpOk = false;
-        let httpCode = "000";
+        const httpCode = metrics?.[1] ?? "000";
 
         if (healthPart.startsWith("{")) {
           try {
@@ -945,7 +1015,6 @@ export class BridgeManager implements vscode.Disposable {
             if (typeof parsed.id === "string" && parsed.id.trim()) {
               remoteGatewayId = parsed.id.trim();
               mcpOk = true;
-              httpCode = "200";
               gatewayOk = remoteGatewayId === this.localMcps.machineId;
             }
           } catch {
@@ -953,15 +1022,14 @@ export class BridgeManager implements vscode.Disposable {
           }
         }
 
+        if (gatewayOk && !this.isStaleConnect(epoch)) this.lastGatewayOkAt = Date.now();
+        this.trace(`${summary} 网关身份=${gatewayOk ? "本机" : mcpOk ? "其他设备" : "无法识别"}`, epoch);
         let errorText = "";
         if (!mcpOk) {
-          errorText =
-            healthPart ||
-            (stderr ?? "").trim() ||
-            `远程网关 127.0.0.1:${remoteGatewayPort} 无响应`;
+          errorText = `远端网关 :${remoteGatewayPort} 返回了无法识别的响应 (HTTP ${httpCode})`;
         } else if (!gatewayOk) {
           errorText = remoteGatewayId
-            ? `远程网关 127.0.0.1:${remoteGatewayPort}/health 属于另一台在线设备 (${remoteGatewayId} != ${this.localMcps.machineId})`
+            ? `远程网关 :${remoteGatewayPort} 属于另一台在线设备，请先断开该设备再重连`
             : `远程网关 127.0.0.1:${remoteGatewayPort}/health 未就绪或不属于本机`;
         }
 
@@ -1022,7 +1090,7 @@ export class BridgeManager implements vscode.Disposable {
       text.includes("remote port forwarding failed") ||
       text.includes("cannot listen to port")
     ) {
-      return "远程端口被占用：可能是网络切换后的残留连接（服务器约 90 秒后自动清理），或旧版本插件窗口 / 其他电脑正在使用同一个 Linux 用户";
+      return "远端端口绑定失败，可能仍由旧隧道或其他设备占用";
     }
     if (
       text.includes("connection timed out") ||
@@ -1030,7 +1098,7 @@ export class BridgeManager implements vscode.Disposable {
       text.includes("探测超时")
     ) {
       return this.activeProxy
-        ? `连接超时（经由代理 ${this.activeProxy.host}:${this.activeProxy.port} 连不上远程主机）`
+        ? `SSH 探测超时（经由代理 ${this.activeProxy.host}:${this.activeProxy.port}，未收到完整结果）`
         : "直连远程主机超时（如本地需走代理，请检查 VPN 或设置中心里的代理策略）";
     }
     if (text.includes("permission denied") || text.includes("bad permissions")) {
@@ -1042,7 +1110,7 @@ export class BridgeManager implements vscode.Disposable {
       text.includes("client_loop") ||
       text.includes("kex_exchange_identification")
     ) {
-      return "网络连接中断（可能是 VPN 切换节点或网络波动）";
+      return "SSH 连接已中断，无法仅凭断线信息确定中断位置";
     }
     if (text.includes("no route to host") || text.includes("network is unreachable")) {
       return "本地网络不可达";

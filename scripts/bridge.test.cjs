@@ -19,16 +19,20 @@ const vscode = { workspace: { getConfiguration: () => ({
   get: (_, fallback) => fallback,
 }) } };
 const fixture = {};
+const commands = {
+  spawn: () => assert.fail("不应创建 SSH 进程"),
+  execFile: () => assert.fail("不应执行真实 SSH 命令"),
+};
 const load = new Function("module", "require", source);
 load(fixture, name => name === "vscode" ? vscode :
-  name === "child_process" ? { spawn: () => assert.fail("不应创建 SSH 进程") } : require(name));
+  name === "child_process" ? commands : require(name));
 const api = fixture.exports;
 const cfg = api.getBridgeConfig();
-const failed = { sshOk: true, mcpOk: false, gatewayOk: false, errorText: "curl: (7)" };
+const failed = { sshOk: true, curlCode: 7, mcpOk: false, gatewayOk: false, errorText: "curl: (7)" };
 
 function makeWindow() {
   return Object.assign(Object.create(api.BridgeManager.prototype), {
-    state: { status: "connected" }, connectionEpoch: 1, consecutiveHealthFailures: 0,
+    state: { status: "connected" }, connectionEpoch: 1, consecutiveHealthFailures: 0, reconnectAttempts: 0,
     logger: { info() {}, warn() {}, error() {} },
     localMcps: { getGatewayPort: () => 1234 },
     isTcpListening: async () => true,
@@ -62,11 +66,68 @@ test("其他窗口持锁时禁止建隧道，拿锁后复查并复用", async t 
   assert.equal(fs.existsSync(lock), false);
 });
 
-test("探测超时不抢占端口", async () => {
+const timeout = { ...failed, curlCode: 28, errorText: "SSH 已连通，网关超时" };
+
+test("根据远端退出码区分端口未监听、网关超时和 SSH 故障", async t => {
+  const peer = makeWindow();
+  delete peer.probeRemoteBridge;
+  let code = 7;
+  t.mock.method(commands, "execFile", (_, args, options, callback) => {
+    assert.match(args.at(-1), /^curl .*17676\/health$/);
+    callback({ code }, "", "error");
+  });
+  const closed = await peer.probeRemoteBridge(cfg, 17676);
+  assert.equal(closed.curlCode, 7);
+  code = 28;
+  const slow = await peer.probeRemoteBridge(cfg, 17676);
+  assert.equal(slow.sshOk, true);
+  assert.match(slow.errorText, /SSH 已连通/);
+  code = 255;
+  const offline = await peer.probeRemoteBridge(cfg, 17676);
+  assert.equal(offline.sshOk, false);
+  assert.equal(offline.curlCode, undefined);
+});
+
+test("网关超时不抢占端口，也不触发代理回退", async () => {
   const peer = makeWindow();
   peer.getTunnelLockPath = () => assert.fail("超时不应尝试拿锁");
-  peer.probeRemoteBridge = async () => ({ ...failed, errorText: "curl: (28) timeout" });
-  assert.equal((await peer.ensureTunnel(cfg, 1234, 1)).ok, false);
+  peer.probeRemoteBridge = async () => timeout;
+  const result = await peer.ensureTunnel({ ...cfg, autoReconnect: false }, 1234, 1);
+  assert.equal(result.ok, false);
+  assert.equal(result.skipDirectFallback, true);
+  assert.equal(result.reason, timeout.errorText);
+});
+
+test("SSH 已通时等待网关恢复，直接复用原隧道", async () => {
+  const peer = makeWindow();
+  peer.reconnectAttempts = 1;
+  peer.setState = state => { peer.state = state; };
+  peer.delay = async () => {};
+  peer.getTunnelLockPath = () => assert.fail("网关恢复后无需拿锁");
+  const results = [timeout, timeout, { sshOk: true, gatewayOk: true, mcpOk: true }];
+  peer.probeRemoteBridge = async () => results.shift();
+  const result = await peer.ensureTunnel({ ...cfg, autoReconnect: true }, 1234, 1);
+  assert.equal(result.ok, true);
+  assert.equal(results.length, 0);
+});
+
+test("等待网关时手动断开会终止探测", async () => {
+  const peer = makeWindow();
+  peer.reconnectAttempts = 1;
+  peer.setState = state => { peer.state = state; };
+  peer.delay = async () => { peer.manualDisconnected = true; };
+  let count = 0;
+  peer.probeRemoteBridge = async () => { count++; return timeout; };
+  const result = await peer.ensureTunnel({ ...cfg, autoReconnect: true }, 1234, 1);
+  assert.equal(result.ok, false);
+  assert.equal(count, 1);
+});
+
+test("SSH 握手失败仍允许自动模式切换线路", async () => {
+  const peer = makeWindow();
+  peer.probeRemoteBridge = async () => ({ sshOk: false, errorText: "connection timed out" });
+  const result = await peer.ensureTunnel(cfg, 1234, 1);
+  assert.equal(result.skipDirectFallback, false);
 });
 
 test("共享窗口连续失败三次才重连，中途恢复重新计数", async t => {
@@ -85,4 +146,30 @@ test("共享窗口连续失败三次才重连，中途恢复重新计数", async
   assert.equal(reconnects, 0);
   await tick();
   assert.equal(reconnects, 1);
+});
+
+test("探测日志记录耗时和身份匹配结果，不记录网关正文", async t => {
+  const peer = makeWindow();
+  delete peer.probeRemoteBridge;
+  const logs = [];
+  peer.logger.info = (_, message) => logs.push(message);
+  peer.localMcps.machineId = "private-id";
+  t.mock.method(commands, "execFile", (_, args, options, callback) => {
+    assert.match(args.at(-1), /%\{time_starttransfer\}/);
+    callback(null, '{"id":"private-id"}', "DDN_TIME=200,0.001,0.501,0.502");
+  });
+  const result = await peer.probeRemoteBridge(cfg, 17676);
+  assert.equal(result.gatewayOk, true);
+  assert.match(logs[0], /HTTP=200.*0.001\/0.501\/0.502.*本机/);
+  assert.doesNotMatch(logs[0], /private-id/);
+});
+
+test("断线快照区分本机网关和代理端口", async () => {
+  const peer = makeWindow();
+  peer.activeProxy = { host: "127.0.0.1", port: 7890 };
+  peer.isTcpListening = async (_, port) => port === 1234;
+  const logs = [];
+  peer.logger.info = (_, message) => logs.push(message);
+  await peer.traceLocalPorts(3);
+  assert.match(logs[0], /轮次=3.*1234\/可连接.*代理端口=不可连接/);
 });
