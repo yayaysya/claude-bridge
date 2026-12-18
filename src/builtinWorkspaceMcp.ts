@@ -11,11 +11,10 @@
 
 import * as crypto from "crypto";
 import * as fs from "fs";
-import * as os from "os";
 import * as path from "path";
 import { execFile } from "child_process";
-import * as vscode from "vscode";
-import { expandHomePath, getActiveWorkspacePath } from "./config";
+import { expandHomePath } from "./config";
+import { getAllowedWorkspaceRoots, isPathInsideAllowedRoots } from "./workspaceRoots";
 
 export const BUILTIN_WORKSPACE_MCP_NAME = "devspace";
 
@@ -27,95 +26,9 @@ const MAX_BASH_TIMEOUT_MS = 180_000;
 /** 记录 open_workspace 分配的 workspaceId -> 本机真实路径映射 */
 const openedWorkspaces = new Map<string, string>();
 
-/** 读取本机允许访问的所有工作区根目录（VS Code 已打开文件夹 + 兼容旧 ~/.devspace/config.jsonc） */
-function getAllowedRoots(): string[] {
-  const roots = new Set<string>();
-  const folders = vscode.workspace.workspaceFolders ?? [];
-  for (const folder of folders) {
-    const raw = folder.uri.fsPath;
-    if (!raw) continue;
-    try {
-      roots.add(fs.realpathSync(raw));
-    } catch {
-      roots.add(path.resolve(raw));
-    }
-  }
-
-  const activeWs = getActiveWorkspacePath();
-  if (activeWs) {
-    try {
-      roots.add(fs.realpathSync(activeWs));
-    } catch {
-      roots.add(path.resolve(activeWs));
-    }
-  }
-
-  // 兼容已有 ~/.devspace/config.jsonc 中配置的 allowedRoots
-  const devspaceCfg = path.join(os.homedir(), ".devspace", "config.jsonc");
-  if (fs.existsSync(devspaceCfg)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(devspaceCfg, "utf8")) as Record<string, unknown>;
-      const ws = parsed.workspaces as Record<string, unknown> | undefined;
-      if (Array.isArray(ws?.allowedRoots)) {
-        for (const item of ws.allowedRoots) {
-          const expanded = expandHomePath(String(item || "").trim());
-          if (!expanded) continue;
-          try {
-            roots.add(fs.realpathSync(expanded));
-          } catch {
-            roots.add(path.resolve(expanded));
-          }
-        }
-      }
-    } catch {
-      // 忽略无效旧配置
-    }
-  }
-
-  return Array.from(roots);
-}
-
-/** 校验候选路径是否位于允许的工作区根目录下（支持尚不存在的新建文件路径） */
-function isInsideAllowedRoots(candidatePath: string, allowedRoots: string[]): boolean {
-  if (allowedRoots.length === 0) {
-    return false;
-  }
-
-  let resolvedCandidate: string;
-  if (fs.existsSync(candidatePath)) {
-    try {
-      resolvedCandidate = fs.realpathSync(candidatePath);
-    } catch {
-      resolvedCandidate = path.resolve(candidatePath);
-    }
-  } else {
-    // 文件尚未创建时，向上找到最近存在的父目录解析真实路径，防符号链接越界
-    let probe = path.resolve(candidatePath);
-    const tail: string[] = [];
-    while (!fs.existsSync(probe)) {
-      const parent = path.dirname(probe);
-      if (parent === probe) break;
-      tail.unshift(path.basename(probe));
-      probe = parent;
-    }
-    try {
-      resolvedCandidate = path.join(fs.realpathSync(probe), ...tail);
-    } catch {
-      resolvedCandidate = path.resolve(candidatePath);
-    }
-  }
-
-  for (const root of allowedRoots) {
-    if (resolvedCandidate === root || resolvedCandidate.startsWith(root + path.sep)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /** 解析工作区根目录（优先 workspaceId / path / cwd，缺省取当前 VS Code 主工作区） */
 function resolveWorkspaceDir(args: Record<string, unknown>): { ok: true; dir: string; roots: string[] } | { ok: false; error: string } {
-  const roots = getAllowedRoots();
+  const roots = getAllowedWorkspaceRoots();
   if (roots.length === 0) {
     return { ok: false, error: "当前 VS Code 未打开任何本地工作区文件夹，请先打开项目目录。" };
   }
@@ -133,7 +46,7 @@ function resolveWorkspaceDir(args: Record<string, unknown>): { ok: true; dir: st
   if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
     return { ok: false, error: `工作区目录不存在: ${resolved}` };
   }
-  if (!isInsideAllowedRoots(resolved, roots)) {
+  if (!isPathInsideAllowedRoots(resolved, roots)) {
     return {
       ok: false,
       error: `安全拦截：目录 '${resolved}' 不在当前允许的工作区范围内 (${roots.join(", ")})。`,
@@ -161,7 +74,7 @@ function resolveSafeFilePath(
     ? path.resolve(expanded)
     : path.resolve(wsRes.dir, expanded);
 
-  if (!isInsideAllowedRoots(target, wsRes.roots)) {
+  if (!isPathInsideAllowedRoots(target, wsRes.roots)) {
     return {
       ok: false,
       error: `安全拦截：文件 '${target}' 超出允许的工作区范围 (${wsRes.roots.join(", ")})。`,

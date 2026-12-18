@@ -1,9 +1,9 @@
 import * as fs from "fs";
-import * as os from "os";
 import * as path from "path";
 import { execFile, spawnSync } from "child_process";
 import { minimatch } from "minimatch";
-import { expandHomePath, getActiveWorkspacePath, getVsCodeAppRoot } from "./config";
+import { expandHomePath, getVsCodeAppRoot } from "./config";
+import { getAllowedWorkspaceRoots, isPathInsideAllowedRoots } from "./workspaceRoots";
 
 export const BUILTIN_FAST_MCP_NAME = "ddn-fast";
 
@@ -53,77 +53,17 @@ export function getSearchBackendLabel(): string {
   return resolveRipgrepPath() ?? "Node 备用扫描（结果可能不完整）";
 }
 
-/** 读取本机允许访问的项目根目录集合（DevSpace allowedRoots + 当前 VS Code 打开的工作区） */
-function getAllowedRoots(): string[] {
-  const roots = new Set<string>();
-  const activeWs = getActiveWorkspacePath();
-  if (activeWs) {
-    try {
-      roots.add(fs.realpathSync(activeWs));
-    } catch {
-      roots.add(path.resolve(activeWs));
-    }
-  }
-
-  const devspaceCfg = path.join(os.homedir(), ".devspace", "config.jsonc");
-  if (fs.existsSync(devspaceCfg)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(devspaceCfg, "utf8")) as Record<
-        string,
-         unknown
-      >;
-      const ws = parsed.workspaces as Record<string, unknown> | undefined;
-      if (Array.isArray(ws?.allowedRoots)) {
-        for (const item of ws.allowedRoots) {
-          const expanded = expandHomePath(String(item || "").trim());
-          if (!expanded) continue;
-          try {
-            roots.add(fs.realpathSync(expanded));
-          } catch {
-            roots.add(path.resolve(expanded));
-          }
-        }
-      }
-    } catch {
-      // 忽略解析异常
-    }
-  }
-
-  return Array.from(roots);
-}
-
-function isInsideAllowedRoots(candidatePath: string, allowedRoots: string[]): boolean {
-  if (allowedRoots.length === 0) {
-    return false;
-  }
-  let realCandidate: string;
-  try {
-    realCandidate = fs.realpathSync(candidatePath);
-  } catch {
-    realCandidate = path.resolve(candidatePath);
-  }
-  for (const root of allowedRoots) {
-    if (
-      realCandidate === root ||
-      realCandidate.startsWith(root + path.sep)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function resolveSafeCwd(rawCwd: unknown): { ok: true; cwd: string; roots: string[] } | { ok: false; error: string } {
   if (typeof rawCwd !== "string" || !rawCwd.trim()) {
     return { ok: false, error: "cwd is required" };
   }
-  const roots = getAllowedRoots();
+  const roots = getAllowedWorkspaceRoots();
   const requested = expandHomePath(rawCwd.trim());
   const resolved = path.resolve(requested);
   if (!fs.existsSync(resolved)) {
     return { ok: false, error: `Workspace directory does not exist: ${resolved}` };
   }
-  if (!isInsideAllowedRoots(resolved, roots)) {
+  if (!isPathInsideAllowedRoots(resolved, roots)) {
     return {
       ok: false,
       error: `Access denied: '${resolved}' is outside allowed workspace roots (${roots.join(", ")}).`,
@@ -141,7 +81,7 @@ function resolveSafeSubPath(
   const target = path.isAbsolute(expanded)
     ? path.resolve(expanded)
     : path.resolve(baseCwd, expanded);
-  if (!isInsideAllowedRoots(target, roots)) {
+  if (!isPathInsideAllowedRoots(target, roots)) {
     return undefined;
   }
   return target;

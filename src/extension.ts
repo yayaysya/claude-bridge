@@ -21,6 +21,10 @@ import { SetupWizardManager } from "./setupWizard";
 import { ProfileStore } from "./profileStore";
 import { SkillManager } from "./skillManager";
 import { LocalMcpManager } from "./localMcpManager";
+import {
+  syncCurrentWindowWorkspaceRoots,
+  unregisterWindowWorkspaceRoots,
+} from "./workspaceRoots";
 
 let bridgeManager: BridgeManager | undefined;
 let terminalManager: TerminalManager | undefined;
@@ -28,6 +32,15 @@ let terminalManager: TerminalManager | undefined;
 export function activate(context: vscode.ExtensionContext): void {
   setExtensionRootPath(context.extensionPath);
   setWindowStateStore(context.workspaceState);
+  syncCurrentWindowWorkspaceRoots();
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      syncCurrentWindowWorkspaceRoots();
+    }),
+    new vscode.Disposable(() => {
+      unregisterWindowWorkspaceRoots();
+    })
+  );
   const outputChannel = vscode.window.createOutputChannel("DuDuNiao · 渡渡鸟");
   const logger = new BridgeLogger(outputChannel);
   const profileStore = new ProfileStore(context.workspaceState);
@@ -538,6 +551,7 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): void {
+  unregisterWindowWorkspaceRoots();
   terminalManager?.dispose();
   bridgeManager?.dispose();
 }
