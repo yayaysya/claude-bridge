@@ -212,7 +212,19 @@ function readCompat<T>(
   return primaryCfg.get<T>(key, fallback);
 }
 
-/** 读取当前插件配置 */
+/** 旧版写死 5-5 版本号的 Claude 预置模型向无版本号别名的兼容映射 */
+const LEGACY_CLAUDE_PRESET_ALIAS_MAP: Record<string, string> = {
+  "claude-opus-5-5": "opus",
+  "claude-sonnet-5-5": "sonnet",
+  "claude-haiku-5-5": "haiku",
+};
+
+/** 将旧版写死版本号的 Claude 预置模型名自动归一为无版本号别名（仅用于 Claude 引擎） */
+export function normalizeClaudeModelAlias(rawModel: string): string {
+  const trimmed = rawModel.trim();
+  return LEGACY_CLAUDE_PRESET_ALIAS_MAP[trimmed] ?? trimmed;
+}
+
 /** 生成窗口级模型缓存键（按“档案 ID + 引擎类型”双维隔离，避免切换 Claude / Antigravity 时串模型） */
 function buildWindowModelKey(profileId: string, engine: AgentEngineType): string {
   return `${profileId}:${engine}`;
@@ -282,6 +294,15 @@ export function getBridgeConfig(): BridgeConfig {
       })
     : readCompat<string>(cfg, legacy, "remoteClaudePath", "claude").trim();
 
+  const rawModel =
+    windowModel !== undefined
+      ? windowModel.trim()
+      : active && active.model !== undefined
+        ? active.model.trim()
+        : readCompat<string>(cfg, legacy, "model", "").trim();
+  const resolvedModel =
+    finalEngine === "claude" ? normalizeClaudeModelAlias(rawModel) : rawModel;
+
   return {
     engine: finalEngine,
     sshHost: active
@@ -309,12 +330,7 @@ export function getBridgeConfig(): BridgeConfig {
     ),
     remoteClaudePath: finalRemoteCli,
     permissionMode: resolvedMode,
-    model:
-      windowModel !== undefined
-        ? windowModel.trim()
-        : active && active.model !== undefined
-          ? active.model.trim()
-          : readCompat<string>(cfg, legacy, "model", "").trim(),
+    model: resolvedModel,
     effort: resolvedEffort,
     chatTheme: resolvedTheme,
     autoConnect: readCompat<boolean>(cfg, legacy, "autoConnect", true),

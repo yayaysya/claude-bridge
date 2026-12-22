@@ -35,13 +35,13 @@ export type ClaudeRunCallbacks = AgentRunCallbacks;
 /** 单次远程对话句柄，支持随时取消 */
 export type ClaudeRunHandle = AgentRunHandle;
 
-/** Claude Code 常用模型预选项 */
+/** Claude Code 常用模型预选项（使用无版本号别名，由远程 CLI 自动映射到各系列最新版） */
 export const CLAUDE_PRESET_MODELS: EngineModelOption[] = [
   { value: "", short: "Default", title: "Default", desc: "跟随远程 EC2 默认配置" },
-  { value: "claude-opus-5-5", short: "Opus", title: "Opus", desc: "最强推理与复杂架构分析" },
+  { value: "opus", short: "Opus", title: "Opus", desc: "最强推理与复杂架构分析 · 自动跟随新版" },
   { value: "claude-fable-5-2[1m]", short: "Fable", title: "Fable (1M)", desc: "Fable 5.2 · 1M 超长上下文" },
-  { value: "claude-sonnet-5-5", short: "Sonnet", title: "Sonnet", desc: "日常开发速度与质量均衡" },
-  { value: "claude-haiku-5-5", short: "Haiku", title: "Haiku", desc: "极速轻量问答" },
+  { value: "sonnet", short: "Sonnet", title: "Sonnet", desc: "日常开发速度与质量均衡 · 自动跟随新版" },
+  { value: "haiku", short: "Haiku", title: "Haiku", desc: "极速轻量问答 · 自动跟随新版" },
 ];
 
 const CLAUDE_REMOTE_DISALLOWED_TOOLS = [

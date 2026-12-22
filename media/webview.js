@@ -462,10 +462,10 @@ const HLJS_LANG_ALIASES = {
 
   const MODEL_OPTIONS = [
     { value: "", short: "Default", title: "Default", desc: "跟随远程默认配置" },
-    { value: "claude-opus-5-5", short: "Opus", title: "Opus", desc: "最强推理与复杂架构分析" },
+    { value: "opus", short: "Opus", title: "Opus", desc: "最强推理与复杂架构分析 · 自动跟随新版" },
     { value: "claude-fable-5-2[1m]", short: "Fable", title: "Fable (1M)", desc: "Fable 5.2 · 1M 超长上下文" },
-    { value: "claude-sonnet-5-5", short: "Sonnet", title: "Sonnet", desc: "日常开发速度与质量均衡" },
-    { value: "claude-haiku-5-5", short: "Haiku", title: "Haiku", desc: "极速轻量问答" },
+    { value: "sonnet", short: "Sonnet", title: "Sonnet", desc: "日常开发速度与质量均衡 · 自动跟随新版" },
+    { value: "haiku", short: "Haiku", title: "Haiku", desc: "极速轻量问答 · 自动跟随新版" },
   ];
 
   const EFFORT_OPTIONS = [
