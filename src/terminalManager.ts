@@ -1,3 +1,4 @@
+import { claudeMcpArgs } from "./mcpDevice";
 import * as vscode from "vscode";
 import {
   BridgeConfig,
@@ -29,7 +30,7 @@ export class TerminalManager {
 
   public openRemoteClaudeTerminal(cfg: BridgeConfig): void {
     const engine = normalizeEngineType(cfg.engine);
-    const key = `${engine}:${cfg.sshUser}@${cfg.sshHost}:${cfg.sshPort}`;
+    const key = `${engine}:${cfg.sshUser}@${cfg.sshHost}:${cfg.sshPort}/${cfg.remotePort}`;
     if (this.terminal && this.lastTerminalKey === key) {
       this.terminal.show();
       return;
@@ -53,6 +54,7 @@ export class TerminalManager {
       const agyModelArgs = buildAgyModelAndEffortArgs(cfg.model, cfg.effort);
       cliArgs.push(...agyModelArgs.cliArgs);
     } else {
+      cliArgs.push(...claudeMcpArgs(cfg));
       cliArgs.push("--permission-mode", shellQuote(cfg.permissionMode));
       if (cfg.model) {
         cliArgs.push("--model", shellQuote(cfg.model));

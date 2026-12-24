@@ -1,3 +1,4 @@
+import { claudeMcpArgs } from "./mcpDevice";
 import { canRetryModel, recordAccessError } from "./claudeTask";
 import * as crypto from "crypto";
 import * as fs from "fs";
@@ -490,6 +491,7 @@ export class SkillManager {
             ]
           : [
               cliBin,
+              ...claudeMcpArgs(cfg),
               "-p",
               "--no-session-persistence",
               ...modelArgs,

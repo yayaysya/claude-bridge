@@ -697,7 +697,7 @@ export function getVsCodeAppRoot(): string {
   return vscode.env.appRoot;
 }
 
-/** 根据档案远程端口计算远程 MCP 桥接网关端口（7676 -> 17676，天然支持多人多端口隔离） */
+/** Antigravity 和旧档案沿用原网关端口映射（7676 -> 17676），Claude 由设备和档案共同确定端口 */
 export function deriveMcpGatewayPort(basePort: number): number {
   const safeBase = Number.isFinite(basePort) && basePort > 0 ? basePort : 7676;
   const candidate = safeBase + 10000;

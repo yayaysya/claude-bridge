@@ -9,8 +9,12 @@ const { buildSync } = require("esbuild");
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ddn-test-"));
 const originalPath = process.env.PATH;
+const originalHome = process.env.HOME;
+process.env.HOME = dir;
 after(() => {
   process.env.PATH = originalPath;
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
   fs.rmSync(dir, { recursive: true, force: true });
 });
 function fixture(name, content) {
@@ -32,7 +36,7 @@ fixture("ssh", '#!/bin/bash\nexec /bin/bash -c "${!#}"\n');
 process.env.PATH = dir + ":" + originalPath;
 const cfg = {
   sshUser: "demo", sshHost: "offline", sshPort: 22, sshProxy: "off",
-  sshKeyPath: "unused", engine: "claude", permissionMode: "plan",
+  sshKeyPath: "unused", remotePort: 7676, engine: "claude", permissionMode: "plan",
 };
 const client = new ClaudeClient({ appendLine() {} });
 function run(script, prompt = "测试\n第二行") {
@@ -204,4 +208,14 @@ test("手机压缩使用完整会话统计，不泄露摘要，避免重复压�
   assert.equal(sessions[0].handoff.sourceSessionId,"a");
   assert.equal(view.phoneContext(session).supportsHandoff,false);
   assert.equal(JSON.stringify(view.phoneContext(session)).includes("内部摘要"),false);
+});
+
+test("Claude 进程仅使用本设备配置，命令行不携带网关口令", async () => {
+  const { handle, assistantMsg } = run(`cat >/dev/null
+[[ "$1" == "--strict-mcp-config" && "$2" == "--mcp-config" ]] || exit 1
+[[ "$3" == "$HOME"/.claude-bridge/mcp/*-7676.json ]] || exit 2
+[[ "$*" != *"$(cat "$HOME/.claude-bridge/gateway-token")"* ]] || exit 3
+echo '{"type":"result","result":"独立配置"}'`);
+  await handle.promise;
+  assert.equal(assistantMsg.text, "独立配置");
 });

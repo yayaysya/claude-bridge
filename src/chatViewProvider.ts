@@ -29,7 +29,6 @@ import {
   QuotaSnapshot,
   SessionStore,
 } from "./sessionStore";
-import { TerminalManager } from "./terminalManager";
 import { RulesSyncManager } from "./rulesSync";
 import { ProfileStore } from "./profileStore";
 import { SkillManager } from "./skillManager";
@@ -104,7 +103,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     private readonly bridge: BridgeManager,
     private readonly claude: ClaudeClient,
     private readonly sessions: SessionStore,
-    private readonly terminal: TerminalManager,
     private readonly rulesSync: RulesSyncManager,
     private readonly profiles: ProfileStore,
     private readonly skills: SkillManager
@@ -638,7 +636,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
 
       case "openTerminal":
-        this.terminal.openRemoteClaudeTerminal(getBridgeConfig());
+        await vscode.commands.executeCommand("claudeBridge.openTerminal");
         break;
 
       case "openSettings":

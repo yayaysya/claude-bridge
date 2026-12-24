@@ -192,9 +192,6 @@ export class SettingsPanel {
           break;
         }
         const connected = await this.bridge.connect(true);
-        if (connected) {
-          await this.localMcps.syncToRemote(getBridgeConfig(), [], { force: true });
-        }
         this.logger.info("Cloud", `终端账号「${res.account}」已登录`);
         this.syncState();
         void this.panel.webview.postMessage({
@@ -202,7 +199,7 @@ export class SettingsPanel {
           ok: true,
           message: connected
             ? `已登录「${res.account}」并连通安全通道`
-            : `已登录「${res.account}」，但当前网络尚未连通：${this.bridge.getState().detail}`,
+            : `已登录「${res.account}」，但连接未完成：${this.bridge.getState().detail}`,
         });
         break;
       }
@@ -299,9 +296,7 @@ export class SettingsPanel {
           const saved = this.localMcps.upsertServer(item);
           names.push(saved.name);
         }
-        const syncRes = await this.localMcps.syncToRemote(getBridgeConfig(), [], {
-          force: true,
-        });
+        const syncRes = await this.localMcps.syncToRemote(getBridgeConfig());
         this.syncState();
         this.postToast(
           syncRes.ok,
@@ -314,7 +309,7 @@ export class SettingsPanel {
         const name = String(msg.name ?? "");
         const enabled = Boolean(msg.enabled);
         this.localMcps.setServerEnabled(name, enabled);
-        await this.localMcps.syncToRemote(getBridgeConfig(), [], { force: true });
+        await this.localMcps.syncToRemote(getBridgeConfig());
         this.syncState();
         break;
       }
@@ -322,7 +317,7 @@ export class SettingsPanel {
       case "removeLocalMcp": {
         const name = String(msg.name ?? "");
         this.localMcps.deleteServer(name);
-        await this.localMcps.syncToRemote(getBridgeConfig(), [name], { force: true });
+        await this.localMcps.syncToRemote(getBridgeConfig(), [name]);
         this.syncState();
         break;
       }

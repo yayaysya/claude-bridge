@@ -12,3 +12,5 @@ tsconfig.json
 *.map
 .gitignore
 优化方案.md
+
+.superpowers/**

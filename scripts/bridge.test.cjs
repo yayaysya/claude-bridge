@@ -7,7 +7,7 @@ const path = require("node:path");
 
 const source = buildSync({
   stdin: {
-    contents: 'export * from "./src/bridgeManager"; export * from "./src/config";',
+    contents: 'export * from "./src/bridgeManager"; export * from "./src/config"; export * from "./src/localMcpManager"; export * from "./src/mcpDevice";',
     resolveDir: process.cwd(),
   },
   bundle: true, platform: "node", write: false, external: ["vscode"],
@@ -34,7 +34,7 @@ function makeWindow() {
   return Object.assign(Object.create(api.BridgeManager.prototype), {
     state: { status: "connected" }, connectionEpoch: 1, consecutiveHealthFailures: 0, reconnectAttempts: 0,
     logger: { info() {}, warn() {}, error() {} },
-    localMcps: { getGatewayPort: () => 1234 },
+    localMcps: { getGatewayPort: () => 1234, remoteGatewayPort: () => 17676 },
     isTcpListening: async () => true,
     probeRemoteBridge: async () => failed,
   });
@@ -172,4 +172,124 @@ test("断线快照区分本机网关和代理端口", async () => {
   peer.logger.info = (_, message) => logs.push(message);
   await peer.traceLocalPorts(3);
   assert.match(logs[0], /轮次=3.*1234\/可连接.*代理端口=不可连接/);
+});
+
+test("重连等待 MCP 验证，鉴权失败时不报告已连接", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ddn-connect-"));
+  t.after(() => {
+    api.setActiveProfileResolver(undefined);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const sshKeyPath = path.join(dir, "test-key");
+  fs.writeFileSync(sshKeyPath, "", { mode: 0o600 });
+  api.setActiveProfileResolver(() => ({ ...cfg, sshKeyPath, sshHost: "test", sshUser: "test", sshProxy: "off" }));
+  const peer = makeWindow();
+  peer.stateEmitter = { fire() {} };
+  peer.ensureTunnel = async () => ({ ok: true });
+  peer.localMcps.ensureGatewayListening = async () => 1234;
+  peer.startHealthCheck = () => {};
+  let retries = 0;
+  peer.scheduleReconnectIfNeeded = () => retries++;
+  let checks = 0;
+  peer.localMcps.syncToRemote = async () => {
+    assert.equal(peer.state.status, "connecting");
+    checks++;
+    return { ok: checks === 2, message: "MCP 401" };
+  };
+  assert.equal(await peer.doConnect(1), false);
+  assert.equal(peer.state.status, "error");
+  assert.match(peer.state.detail, /401/);
+  assert.equal(retries, 1);
+  assert.equal(await peer.doConnect(1), true);
+  assert.equal(peer.state.status, "connected");
+  assert.equal(checks, 2);
+});
+
+test("远程配置被覆盖后重连修正口令，实际验证两个内置 MCP", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ddn-mcp-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  // 只替换 SSH 传输，保留真实注册脚本和 HTTP 网关。
+  t.mock.method(commands, "execFile", (command, args, options, callback) => {
+    assert.equal(command, "ssh");
+    return require("node:child_process").execFile("sh", ["-c", args.at(-1)], {
+      ...options, env: { ...process.env, HOME: home },
+    }, callback);
+  });
+  const target = { ...cfg, sshKeyPath: "test", sshHost: "test", remotePort: 7676 };
+  async function startGateway(token) {
+    const gateway = Object.assign(Object.create(api.LocalMcpManager.prototype), {
+      servers: [], token, logger: { info() {}, warn() {} },
+    });
+    const requests = [];
+    const server = require("node:http").createServer((req, res) => {
+      if (req.method === "POST") {
+        requests.push(req.url);
+        if (gateway.reject) delete req.headers.authorization;
+      }
+      void gateway.handleHttpRequest(req, res);
+    });
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    t.after(() => server.close());
+    gateway.listenPort = server.address().port;
+    // 本地回环端口代替 SSH 转发后的远程端口。
+    gateway.remoteGatewayPort = () => gateway.listenPort;
+    const file = path.join(home, api.deviceMcpFile(gateway.machineId, target.remotePort).slice(2));
+    return { gateway, requests, file, read: () => JSON.parse(fs.readFileSync(file, "utf8")) };
+  }
+  const globalFile = path.join(home, ".claude.json");
+  fs.writeFileSync(globalFile, '{"existing":true}');
+  const { gateway, requests, file, read } = await startGateway("test-only");
+  const peer = await startGateway("other-device");
+  const results = await Promise.all([gateway.syncToRemote(target), peer.gateway.syncToRemote(target)]);
+  for (const result of results) assert.ok(result.ok, result.message);
+  assert.deepEqual(requests, ["/mcp/devspace", "/mcp/ddn-fast"]);
+  assert.deepEqual(peer.requests, requests);
+  assert.notEqual(peer.file, file);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  const changed = read();
+  changed.mcpServers.devspace.headers.Authorization = "Bearer obsolete";
+  changed.mcpServers.stale = {};
+  fs.writeFileSync(file, JSON.stringify(changed));
+  assert.ok((await gateway.syncToRemote(target)).ok);
+  assert.equal(read().mcpServers.devspace.headers.Authorization, "Bearer test-only");
+  assert.equal(read().mcpServers.stale, undefined);
+  assert.equal(peer.read().mcpServers.devspace.headers.Authorization, "Bearer other-device");
+  assert.equal(fs.readFileSync(globalFile, "utf8"), '{"existing":true}');
+  const inode = fs.statSync(file).ino;
+  gateway.reject = true;
+  const failed = await gateway.syncToRemote(target);
+  assert.equal(failed.ok, false);
+  assert.match(failed.message, /devspace.*401/);
+  assert.doesNotMatch(failed.message, /test-only/);
+  assert.equal(fs.statSync(file).ino, inode);
+  gateway.remoteGatewayPort = () => peer.gateway.listenPort;
+  const conflict = await gateway.syncToRemote(target);
+  assert.equal(conflict.ok, false);
+  assert.match(conflict.message, /没有连回本机/);
+  assert.equal(peer.requests.length, 2);
+
+  const agyTarget = { ...target, engine: "antigravity" };
+  assert.ok((await peer.gateway.syncToRemote(agyTarget)).ok);
+  const agyFile = path.join(home, ".gemini/config/mcp_config.json");
+  const agy = JSON.parse(fs.readFileSync(agyFile, "utf8"));
+  assert.match(agy.mcpServers.devspace.serverUrl, /devspace\?k=other-device$/);
+  assert.equal(peer.read().mcpServers.devspace.serverUrl, undefined);
+});
+
+test("区分 Windows、WSL、普通 Linux 和另一台 Windows，同环境多窗口复用", () => {
+  assert.equal(api.runtimeKind("win32", "10", ""), "windows");
+  assert.equal(api.runtimeKind("linux", "6.6-microsoft-standard-WSL2", ""), "wsl");
+  assert.equal(api.runtimeKind("linux", "6.6", "Ubuntu"), "wsl");
+  assert.equal(api.runtimeKind("linux", "6.6", ""), "linux");
+  const win = api.deviceId("first", "windows");
+  const wsl = api.deviceId("first", "wsl");
+  const peer = api.deviceId("second", "windows");
+  assert.equal(win, api.deviceId("first", "windows"));
+  const ids = [win, wsl, peer];
+  assert.equal(new Set(ids).size, 3);
+  assert.equal(new Set(ids.map(id => api.claudeGatewayPort(id, 7676))).size, 3);
+  assert.equal(new Set(ids.map(id => api.deviceMcpFile(id, 7676))).size, 3);
 });

@@ -6,7 +6,7 @@
  * 2. 支持直接解析 `claude mcp add ...` 命令或标准 `mcpServers` JSON 快速导入本地 stdio MCP；
  * 3. 在本机 `127.0.0.1:<系统分配的端口>` 启动轻量 Streamable HTTP 网关，将远程通过 SSH 反向隧道发来的
  *    `/mcp/<name>` JSON-RPC 请求实时翻译给本机 stdio 子进程（支持懒加载、进程保活复用、二次 initialize 透明响应与空闲回收）；
- * 4. 负责在远程 VPS 上自动执行 `claude mcp add/remove --transport http`（及 `agy mcp`）同步启用状态，并提供本机一键连通测试。
+ * 4. 通过 SSH 核对远程 MCP 配置并验证内置工具的访问权限，提供本机一键连通测试。
  */
 
 import { ChildProcess, execFile, spawn } from "child_process";
@@ -23,6 +23,7 @@ import {
   normalizeEngineType,
   shellQuote,
 } from "./config";
+import { claudeGatewayPort, deviceId, deviceMcpFile, loadOrCreateGatewayToken, runtimeKind } from "./mcpDevice";
 import { BridgeLogger } from "./logger";
 import { BUILTIN_FAST_MCP_NAME, getSearchBackendLabel, handleBuiltinFastMcpRpc } from "./builtinFastMcp";
 import { BUILTIN_WORKSPACE_MCP_NAME, handleBuiltinWorkspaceMcpRpc } from "./builtinWorkspaceMcp";
@@ -94,26 +95,6 @@ const DATA_DIR = path.join(os.homedir(), ".claude-bridge");
 const LOCAL_MCPS_FILE = path.join(DATA_DIR, "local-mcps.json");
 const WORKER_IDLE_MS = 30 * 60 * 1000;
 const RPC_TIMEOUT_MS = 35_000;
-
-/** 同时打开多个窗口时，仅发布一份已完整写入的口令。 */
-function loadOrCreateGatewayToken(): string {
-  const file = path.join(DATA_DIR, "gateway-token");
-  if (!fs.existsSync(file)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-    const temporary = file + "." + crypto.randomUUID();
-    fs.writeFileSync(temporary, crypto.randomBytes(32).toString("base64url"), { mode: 0o600, flag: "wx" });
-    try {
-      fs.linkSync(temporary, file);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    } finally {
-      fs.unlinkSync(temporary);
-    }
-  }
-  const token = fs.readFileSync(file, "utf8").trim();
-  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error("本机网关口令文件格式错误");
-  return token;
-}
 
 /** 校验 MCP 名称合法性 */
 export function sanitizeMcpName(raw: string): string {
@@ -367,7 +348,6 @@ export class LocalMcpManager implements vscode.Disposable {
   /** 本机网关口令：同一台电脑所有窗口共用，首次监听网关时从 ~/.claude-bridge/gateway-token 读取 */
   private token = "";
   private readonly workers = new Map<string, ManagedStdioWorker>();
-  private readonly syncedRemoteFingerprints = new Map<string, string>();
 
   private readonly changeEmitter = new vscode.EventEmitter<void>();
   public readonly onDidChange = this.changeEmitter.event;
@@ -388,12 +368,13 @@ export class LocalMcpManager implements vscode.Disposable {
     }));
   }
 
-  public hasEnabledServers(): boolean {
-    // 内置 ddn-fast 批量快读/快搜服务常驻开启，确保双端口隧道与远程注册自动生效
-    return true;
+  public remoteGatewayPort(cfg: Pick<BridgeConfig, "engine" | "remotePort">): number {
+    return cfg.engine === "antigravity"
+      ? deriveMcpGatewayPort(cfg.remotePort)
+      : claudeGatewayPort(this.machineId, cfg.remotePort);
   }
 
-  public getGatewayStatus(cfg: Pick<BridgeConfig, "localPort" | "remotePort">): {
+  public getGatewayStatus(cfg: Pick<BridgeConfig, "engine" | "localPort" | "remotePort">): {
     listening: boolean;
     localGatewayPort: number;
     remoteGatewayPort: number;
@@ -402,7 +383,7 @@ export class LocalMcpManager implements vscode.Disposable {
     return {
       listening: Boolean(this.httpServer && this.listenPort > 0),
       localGatewayPort: this.getGatewayPort(),
-      remoteGatewayPort: deriveMcpGatewayPort(cfg.remotePort),
+      remoteGatewayPort: this.remoteGatewayPort(cfg),
       runningWorkers: [
         BUILTIN_WORKSPACE_MCP_NAME,
         BUILTIN_FAST_MCP_NAME,
@@ -481,7 +462,7 @@ export class LocalMcpManager implements vscode.Disposable {
    * 远端 /health 返回值与之一致，说明远程端口连回的是本机（本窗口或本机其他窗口）。
    */
   public get machineId(): string {
-    return crypto.createHmac("sha256", this.token).update("ddn-machine-id").digest("hex").slice(0, 16);
+    return deviceId(this.token || loadOrCreateGatewayToken());
   }
 
   public getGatewayPort(): number {
@@ -499,7 +480,7 @@ export class LocalMcpManager implements vscode.Disposable {
       server.listen(0, "127.0.0.1", () => {
         this.httpServer = server;
         this.listenPort = (server.address() as import("net").AddressInfo).port;
-        this.logger.info("LocalMCP", `本窗口 MCP 网关已监听 :${this.listenPort}，ddn-fast 搜索程序：${getSearchBackendLabel()}`);
+        this.logger.info("LocalMCP", `${runtimeKind()} 设备 ${this.machineId} 的 MCP 网关已监听 :${this.listenPort}，ddn-fast 搜索程序：${getSearchBackendLabel()}`);
         this.warmUpEnabledWorkers();
         resolve(this.listenPort);
       });
@@ -639,8 +620,7 @@ export class LocalMcpManager implements vscode.Disposable {
    */
   public async syncToRemote(
     cfg: BridgeConfig,
-    extraRemoveNames: string[] = [],
-    options?: { force?: boolean }
+    extraRemoveNames: string[] = []
   ): Promise<LocalMcpSyncResult> {
     if (!cfg.sshHost || !cfg.sshKeyPath) {
       return {
@@ -656,7 +636,7 @@ export class LocalMcpManager implements vscode.Disposable {
     } catch (err) {
       return { ok: false, syncedCount: 0, removedCount: 0, message: `启动网关失败：${String(err)}` };
     }
-    const remoteGatewayPort = deriveMcpGatewayPort(cfg.remotePort);
+    const remoteGatewayPort = this.remoteGatewayPort(cfg);
     const engine = normalizeEngineType(cfg.engine);
 
     const userEnabledNames = this.servers
@@ -667,7 +647,8 @@ export class LocalMcpManager implements vscode.Disposable {
           s.name !== BUILTIN_WORKSPACE_MCP_NAME
       )
       .map((s) => s.name);
-    const enabledNames = [BUILTIN_WORKSPACE_MCP_NAME, BUILTIN_FAST_MCP_NAME, ...userEnabledNames];
+    const builtins = [BUILTIN_WORKSPACE_MCP_NAME, BUILTIN_FAST_MCP_NAME];
+    const enabledNames = [...builtins, ...userEnabledNames];
 
     const disabledNames = new Set<string>([
       ...this.servers.filter((s) => !s.enabled).map((s) => s.name),
@@ -677,26 +658,6 @@ export class LocalMcpManager implements vscode.Disposable {
       disabledNames.delete(en);
     }
 
-    const syncFingerprint = JSON.stringify({
-      host: cfg.sshHost,
-      port: cfg.sshPort,
-      user: cfg.sshUser,
-      engine,
-      remoteGatewayPort,
-      tokenHash: crypto.createHash("sha256").update(this.token).digest("hex").slice(0, 8),
-      enabled: enabledNames,
-      disabled: Array.from(disabledNames),
-    });
-    const syncTarget = JSON.stringify([cfg.sshHost, cfg.sshPort, cfg.sshUser, engine]);
-    if (!options?.force && extraRemoveNames.length === 0 && this.syncedRemoteFingerprints.get(syncTarget) === syncFingerprint) {
-      return {
-        ok: true,
-        syncedCount: enabledNames.length,
-        removedCount: 0,
-        message: "远程 MCP 注册无变化，已跳过重复同步。",
-      };
-    }
-
     // 口令从 SSH 标准输入传递，以免出现在两端的进程参数和错误日志中。
     const cmds: string[] = [
       'export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"',
@@ -704,12 +665,13 @@ export class LocalMcpManager implements vscode.Disposable {
     ];
     const agy = engine === "antigravity";
     const meta = JSON.stringify({
-      enabled: enabledNames, disabled: Array.from(disabledNames),
+      builtins, enabled: enabledNames, disabled: Array.from(disabledNames),
       port: remoteGatewayPort, machineId: this.machineId, agy,
+      file: agy ? "~/.gemini/config/mcp_config.json" : deviceMcpFile(this.machineId, cfg.remotePort),
     });
-    // Claude 的 user scope 注册在 ~/.claude.json，agy 使用独立的 mcp_config.json。
+    // Claude 只写本设备的独立配置，保留远程用户原有的登录信息和全局配置。
     // agy 是否会带上 headers 尚未在真机确认，URL 里同时带 ?k=口令，网关两种方式都认。
-    // 远端 claude 运行中可能整体重写 ~/.claude.json 覆盖本次写入，因此写完回读确认，最多重试 3 次。
+    // 多窗口可能同时更新配置，写完回读确认，最多重试 3 次。
     const configure = `import json, os, sys, tempfile, time, urllib.request
 d = json.loads(${JSON.stringify(meta)})
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -726,10 +688,12 @@ def update(file, edit):
     if os.path.exists(target):
         with open(target) as f:
             cfg = json.load(f)
-    edit(cfg)
+    if not edit(cfg):
+        return False
     with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as f:
         json.dump(cfg, f, indent=2)
     os.replace(f.name, target)
+    return True
 def build_entry(name):
     url = "http://127.0.0.1:{}/mcp/{}".format(d["port"], name)
     if d["agy"]:
@@ -738,32 +702,60 @@ def build_entry(name):
         entry = {"type": "http", "url": url}
     entry["headers"] = {"Authorization": "Bearer " + token}
     return entry
-def register(cfg):
-    servers = cfg.setdefault("mcpServers", {})
-    for name in d["disabled"]:
-        servers.pop(name, None)
-    for name in d["enabled"]:
-        servers[name] = build_entry(name)
+expected = {name: build_entry(name) for name in d["enabled"]}
 def registered(cfg):
     servers = cfg.get("mcpServers") or {}
+    if not d["agy"]:
+        return servers == expected
     if any(name in servers for name in d["disabled"]):
         return False
-    return all(servers.get(name) == build_entry(name) for name in d["enabled"])
+    return all(servers.get(name) == entry for name, entry in expected.items())
+def register(cfg):
+    if registered(cfg):
+        return False
+    if d["agy"]:
+        servers = cfg.setdefault("mcpServers", {})
+        for name in d["disabled"]:
+            servers.pop(name, None)
+        servers.update(expected)
+    else:
+        cfg["mcpServers"] = expected
+    return True
 def permissions(cfg):
+    changed = False
     allow = cfg.setdefault("permissions", {}).setdefault("allow", [])
     for name in d["enabled"]:
         rule = "mcp({}/*)".format(name)
         if rule not in allow:
             allow.append(rule)
-mcp_file = "~/.gemini/config/mcp_config.json" if d["agy"] else "~/.claude.json"
+            changed = True
+    return changed
+def verify_access(name, entry):
+    url = entry["serverUrl"] if d["agy"] else entry["url"]
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+    request = urllib.request.Request(url, data=body, headers=entry["headers"])
+    request.add_header("Content-Type", "application/json")
+    try:
+        with opener.open(request, timeout=5) as response:
+            reply = json.load(response)
+    except urllib.error.HTTPError as err:
+        sys.exit("MCP {} 鉴权检查失败 (HTTP {})".format(name, err.code))
+    except (OSError, ValueError):
+        sys.exit("MCP {} 无法连接或响应无效".format(name))
+    if not isinstance(reply, dict) or reply.get("id") != 1 or "result" not in reply or "error" in reply:
+        sys.exit("MCP {} 未返回有效的 ping 响应".format(name))
+mcp_file = d["file"]
 for attempt in range(3):
-    update(mcp_file, register)
-    time.sleep(0.5)
+    if update(mcp_file, register):
+        time.sleep(0.5)
     with open(os.path.expanduser(mcp_file)) as f:
-        if registered(json.load(f)):
+        saved = json.load(f)
+        if registered(saved):
             break
 else:
     sys.exit("MCP 注册写入后被远端进程覆盖，请稍后重连再试")
+for name in d["builtins"]:
+    verify_access(name, saved["mcpServers"][name])
 if d["agy"]:
     update("~/.gemini/antigravity-cli/settings.json", permissions)`;
     cmds.push(`python3 -c ${shellQuote(configure)}`);
@@ -797,7 +789,6 @@ if d["agy"]:
             });
             return;
           }
-          this.syncedRemoteFingerprints.set(syncTarget, syncFingerprint);
           const summaryParts: string[] = [];
           if (enabledNames.length > 0) {
             summaryParts.push(`已注册 ${enabledNames.join("、")}`);

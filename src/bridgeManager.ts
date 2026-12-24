@@ -8,7 +8,6 @@ import * as vscode from "vscode";
 import {
   BridgeConfig,
   buildBaseSshArgs,
-  deriveMcpGatewayPort,
   getBridgeConfig,
   hasRuntimeDirectFallback,
   ResolvedSshProxy,
@@ -228,7 +227,7 @@ export class BridgeManager implements vscode.Disposable {
   }
 
   private buildTargetKey(cfg: BridgeConfig): string {
-    return `${cfg.sshUser}@${cfg.sshHost}:${cfg.sshPort}/${cfg.remotePort}`;
+    return `${cfg.sshUser}@${cfg.sshHost}:${cfg.sshPort}/${cfg.remotePort}/${cfg.engine}`;
   }
 
   private isStaleConnect(epoch: number): boolean {
@@ -397,6 +396,17 @@ export class BridgeManager implements vscode.Disposable {
       return false;
     }
 
+    // 4. 隧道连通只代表网关可达，确认远端凭据可以调用内置工具后再允许发起任务。
+    this.setState({ ...this.state, status: "connecting", detail: "正在核对远程 MCP 配置并验证访问权限..." });
+    const registration = await this.localMcps.syncToRemote(cfg);
+    if (this.isStaleConnect(epoch)) return false;
+    if (!registration.ok) {
+      this.stopManagedTunnel();
+      this.fail(registration.message);
+      this.scheduleReconnectIfNeeded(cfg);
+      return false;
+    }
+
     this.reconnectAttempts = 0;
     this.consecutiveHealthFailures = 0;
     const proxySuffix = this.activeProxy
@@ -509,7 +519,7 @@ export class BridgeManager implements vscode.Disposable {
     localGatewayPort: number,
     epoch: number
   ): Promise<EnsureTunnelResult> {
-    const remoteGatewayPort = deriveMcpGatewayPort(cfg.remotePort);
+    const remoteGatewayPort = this.localMcps.remoteGatewayPort(cfg);
     const targetKey = this.buildTargetKey(cfg);
 
     // 若当前窗口还挂着连向旧服务器的隧道，先强制关闭，避免删/切档案后留下幽灵隧道
@@ -731,7 +741,7 @@ export class BridgeManager implements vscode.Disposable {
 
       const probe = await this.probeRemoteBridge(
         cfg,
-        deriveMcpGatewayPort(cfg.remotePort),
+        this.localMcps.remoteGatewayPort(cfg),
         20_000
       );
       if (this.healthTimer !== timer || this.manualDisconnected) return;
@@ -751,7 +761,7 @@ export class BridgeManager implements vscode.Disposable {
         this.consecutiveHealthFailures = 0;
         this.stopManagedTunnel();
         this.fail(
-          `远程端口 :${cfg.remotePort} 已被另一台在线设备占用（对方设备 ID: ${probe.remoteGatewayId}，本机: ${this.localMcps.machineId}）。已停止自动重连，请断开那台设备或换端口后手动重连`
+          `远程网关 :${this.localMcps.remoteGatewayPort(cfg)} 已被另一台在线设备占用（对方设备 ID: ${probe.remoteGatewayId}，本机: ${this.localMcps.machineId}）。已停止自动重连，请断开那台设备或换端口后手动重连`
         );
         return;
       }
@@ -869,7 +879,7 @@ export class BridgeManager implements vscode.Disposable {
     fs.mkdirSync(lockDir, { recursive: true });
     const hash = crypto
       .createHash("sha256")
-      .update(`${cfg.sshUser}@${cfg.sshHost}:${cfg.sshPort}/${cfg.remotePort}`)
+      .update(this.buildTargetKey(cfg))
       .digest("hex")
       .slice(0, 12);
     return path.join(lockDir, `tunnel-${hash}.lock`);

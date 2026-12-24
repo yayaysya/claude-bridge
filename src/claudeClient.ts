@@ -1,3 +1,4 @@
+import { claudeMcpArgs } from "./mcpDevice";
 import { REMOTE_RUNNER, canRetryModel, recordAccessError, resumeBackground, isAccessError } from "./claudeTask";
 import { spawn } from "child_process";
 import * as vscode from "vscode";
@@ -114,7 +115,7 @@ export class ClaudeClient {
     }
 
     const claudeBin = shellQuote(resolveRemoteCliPath(cfg));
-    const remoteCmd = `export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"; exec ${claudeBin} -p --output-format stream-json --verbose --no-session-persistence`;
+    const remoteCmd = `export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"; exec ${claudeBin} ${claudeMcpArgs(cfg).join(" ")} -p --output-format stream-json --verbose --no-session-persistence`;
     const sshArgs = [
       ...buildBaseSshArgs(cfg, { batchMode: true }),
       `${cfg.sshUser}@${cfg.sshHost}`,
@@ -198,6 +199,7 @@ export class ClaudeClient {
     ): Promise<HandoffSummaryResult> => {
       const claudeArgs = [
         shellQuote(resolveRemoteCliPath(cfg)),
+        ...claudeMcpArgs(cfg),
         "-p",
         ...extraArgs,
         "--output-format",
@@ -407,6 +409,7 @@ export class ClaudeClient {
     const hasImages = Array.isArray(images) && images.length > 0;
     const claudeArgs: string[] = [
       shellQuote(resolveRemoteCliPath(cfg)),
+      ...claudeMcpArgs(cfg),
       "-p",
       "--output-format",
       "stream-json",

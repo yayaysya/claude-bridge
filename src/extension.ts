@@ -20,6 +20,7 @@ import { SettingsPanel } from "./settingsPanel";
 import { SetupWizardManager } from "./setupWizard";
 import { ProfileStore } from "./profileStore";
 import { SkillManager } from "./skillManager";
+import { runtimeKind } from "./mcpDevice";
 import { LocalMcpManager } from "./localMcpManager";
 import {
   syncCurrentWindowWorkspaceRoots,
@@ -58,7 +59,6 @@ export function activate(context: vscode.ExtensionContext): void {
     bridgeManager,
     claudeClient,
     sessionStore,
-    terminalManager,
     rulesSync,
     profileStore,
     skillManager
@@ -99,7 +99,7 @@ export function activate(context: vscode.ExtensionContext): void {
       case "connected":
         statusBar.text = `$(plug) ${profileName}: 已连接`;
         statusBar.backgroundColor = undefined;
-        statusBar.tooltip = `渡渡鸟 · ${profileName}\n${state.detail}\n点击打开渡渡鸟快捷菜单`;
+        statusBar.tooltip = `渡渡鸟 · ${profileName}\n${state.detail}\n${runtimeKind()} · 设备 ${localMcpManager.machineId.slice(0, 8)} · 远程网关端口 ${localMcpManager.remoteGatewayPort(getBridgeConfig())}\n点击打开渡渡鸟快捷菜单`;
         break;
       case "connecting":
         statusBar.text = `$(sync~spin) ${profileName}: 连接中`;
@@ -132,9 +132,6 @@ export function activate(context: vscode.ExtensionContext): void {
         void rulesSync.sync(cfg, { includeLocal: cfg.syncLocalRules });
         if (cfg.syncLocalSkills) {
           void skillManager.syncToRemote(cfg, { force: false });
-        }
-        if (localMcpManager.hasEnabledServers()) {
-          void localMcpManager.syncToRemote(cfg);
         }
       }
       prevBridgeStatus = st.status;
@@ -315,7 +312,10 @@ export function activate(context: vscode.ExtensionContext): void {
 
     vscode.commands.registerCommand("claudeBridge.openTerminal", async () => {
       if (bridgeManager && bridgeManager.getState().status !== "connected") {
-        await bridgeManager.connect(false);
+        if (!await bridgeManager.connect(false)) {
+          void vscode.window.showErrorMessage(bridgeManager.getState().detail);
+          return;
+        }
       }
       terminalManager?.openRemoteClaudeTerminal(getBridgeConfig());
     }),
